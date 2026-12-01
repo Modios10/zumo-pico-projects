@@ -58,15 +58,36 @@
 // left -> it must increase. If it decreases, set HEADING_SIGN to -1. If it reads
 // e.g. 90 when pointing along +x, set HEADING_OFFSET_DEG to -90.
 #define HEADING_SIGN        1.0f
-#define HEADING_OFFSET_DEG  5.3f   // from the calibration run (travel 91.8 vs camera 86.5)
+#define HEADING_OFFSET_DEG  -1.1f   // 2 calibration runs at 3116/3000 agreed (-1.2, -1.0)
 
 /* ---------------------------------------------------------------------------
  * Stop points (sharp corners and the final waypoint)
  * ------------------------------------------------------------------------- */
-// A stop waypoint counts as reached inside this radius. STOP_MARGIN_M is added on
-// top to cover camera + CAN latency (tune from the video).
-#define WAYPOINT_TOL_M     0.03f
-#define STOP_MARGIN_M      0.02f   // calibration run: rolls ~2.1 cm after the stop command
+// A stop waypoint counts as reached when the distance still to go ALONG the segment
+// is below WAYPOINT_TOL_M + the expected roll (no side limit: the lookahead runs on
+// past a stop point, so passing it must always stop the robot). Measuring along the
+// segment (not a circle around the waypoint) means a robot that is off to the side
+// does not stop early, so the next leg starts on its line.
+// It is the distance the robot AIMS to stop before the waypoint (added to the roll),
+// so keep it small: run 4 with 0.03 stopped 2-4 cm short at every corner, which put
+// the robot 2-4 cm beside the next leg's line -> it swung from side to side.
+#define WAYPOINT_TOL_M     0.02f
+
+// "Close enough and not getting closer": inside WAYPOINT_NEAR_M, if to_go has not
+// shrunk by at least WAYPOINT_PROGRESS_M within WAYPOINT_WAIT_MS, take the waypoint
+// as reached anyway. This stops the slow creeping at the very end (the reason
+// WAYPOINT_TOL_M had been raised) without making every stop short.
+#define WAYPOINT_NEAR_M      0.05f
+#define WAYPOINT_PROGRESS_M  0.005f
+#define WAYPOINT_WAIT_MS     600
+
+// Expected roll after the stop command (camera + CAN latency + braking). It grows
+// with the arrival speed: run 1 measured ~0.5-1 cm at v=800, ~2.4 cm at v=1044,
+// ~4.5 cm at v=1469. Model: roll = (v - STOP_ROLL_V0) * STOP_ROLL_PER_V, clamped.
+#define STOP_ROLL_V0       800.0f
+#define STOP_ROLL_PER_V    0.00004f   // m per motor unit above STOP_ROLL_V0 (runs 4+5 together:
+                                      // ~1 cm at v=1200, ~2.3-4 cm at v=1500-1900)
+#define STOP_ROLL_MAX_M    0.045f
 
 // Corners that turn more than this are NOT cut: stop on the waypoint, rotate, go on.
 // Smaller corners are followed smoothly. 30 = also the 45 deg corners (waypoints 11-13)
@@ -79,27 +100,32 @@
 // Distance between the centres of the left and right tracks [m]. MEASURE IT.
 // Tracks skid when turning, so the effective value is often a bit larger:
 // if the Zumo makes wider curves than it should, increase it.
-#define TRACK_WIDTH_M      0.2f
+// Run 3 (0.10): on straight legs a commanded curve of k=3-4 turned the robot only
+// ~5-10 deg/s (under-steer), so it corrected too slowly and swung 2-3 cm past the line.
+#define TRACK_WIDTH_M      0.15f
 
 // Lookahead distance Ld [m]. It grows with the speed, between MIN and MAX.
 // Bigger = smoother but cuts more; smaller = tighter but can snake.
 // Keep LD_MAX well below the 0.15 m spacing between the parallel legs.
-#define LD_MIN_M           0.08f
-#define LD_MAX_M           0.14f
+#define LD_MIN_M           0.12f
+#define LD_MAX_M           0.18f
 
 // Forward speed in motor units (this is the RIGHT track; the left one gets LEFT_GAIN).
-#define V_MAX              1500.0f
-#define V_MIN              800.0f   // never slower than this while driving (motors stall)
-// Left/right calibration from MotorTests (1602 left vs 1500 right drives straight).
-// Calibration run: 1602/1500 curved 3.2 deg left over 54 cm -> 1616/1500.
-#define LEFT_GAIN          (1616.0f / 1500.0f)
+#define V_MAX              2500.0f
+#define V_MIN              1100.0f  // never slower than this while driving (run 5: at 800 the
+                                    // robot stalled/crawled the last 2-3 cm before waypoints)
+// Left/right calibration: left track needs a bit more power to drive straight.
+// History: MotorTests 1602/1500 -> calibration run 1616/1500 -> at higher speed
+// the calibration run (CAL_LSPEED/CAL_RSPEED = 3116/3000) suggests 2180/2000
+// (not tried yet: test it in its own run after the stop detection change).
+#define LEFT_GAIN          (2116.0f / 2000.0f)
 // Allowed range of motors_set_speeds().
 #define MOTOR_LIMIT        6000
 
 // Curvature regulation: curves tighter than this radius make the Zumo slow down.
 #define R_MIN_M            0.25f
 // Approach regulation: start slowing down this far before a stop point.
-#define APPROACH_DIST_M    0.10f
+#define APPROACH_DIST_M    0.16f
 
 /* ---------------------------------------------------------------------------
  * Rotate in place (start, sharp corners, or when L ends up far to the side)
@@ -107,14 +133,22 @@
 // Turning in place (left = -speed, right = +speed, like tractor_rotate_left).
 // Speed is proportional to the angle error, clamped between MIN and MAX so the
 // Zumo slows down as it lines up (the position arrives ~100 ms late).
-#define TURN_MAX_SPEED   1500
-#define TURN_MIN_SPEED   1300
+#define TURN_MAX_SPEED   2475
+#define TURN_MIN_SPEED   1650
 #define TURN_KP          25.0f   // motor speed per degree of angle error
 
 // Rotate in place if L is more than ROTATE_ENTER_DEG away from the nose; go back
 // to pure pursuit once it is below ROTATE_EXIT_DEG (gap = hysteresis, no chattering).
 #define ROTATE_ENTER_DEG 25.0f
 #define ROTATE_EXIT_DEG  12.0f
+
+// Latency compensation while rotating in place. The position arrives late, so when
+// the camera says "lined up" the robot has already turned further (run 3: 20-25 deg
+// overshoot after every rotation, e.g. WP3 -> extra rotations on the short leg 3->4).
+// So the robot predicts its heading ROTATE_LATENCY_S ahead with the measured turn rate
+// and uses that predicted angle to slow down and to stop rotating.
+// Still overshooting -> increase it; stops rotating too early -> decrease it.
+#define ROTATE_LATENCY_S 0.25f
 
 // Adaptive stall rescue for rotating in place. Every TURN_STALL_MS:
 //   heading moved < TURN_STALL_DEG  -> stuck: add TURN_BOOST_STEP (up to TURN_BOOST_MAX)
@@ -152,8 +186,8 @@
 #define TT_SPEED_STEP     300     // turn test: step between speeds
 #define TT_TIME_MS        1000    // turn test: how long each speed is applied
 #define CAL_DISTANCE_M    0.50f   // how far to drive [m] (measured by the camera)
-#define CAL_LSPEED        1616   // the speeds being tested (your MotorTests values)
-#define CAL_RSPEED        1500
+#define CAL_LSPEED        3116   // the speeds being tested (your MotorTests values)
+#define CAL_RSPEED        3000
 #define CAL_MAX_TIME_S    8.0f    // safety: give up if 50 cm takes longer than this
 #define CAL_SAMPLES       5       // position samples averaged at start and end
 
@@ -174,7 +208,7 @@ typedef struct {
 
 /* The route: waypoints 1..14 (index 0 here = waypoint 1). */
 static const waypoint_t waypoints[] = {
-    {-0.36f, 1.10f}, {-0.22f, 1.11f}, {-0.22f, 0.42f}, {-0.07f, 0.42f}, {-0.07f, 1.10f},
+    {-0.36f, 1.10f}, {-0.22f, 1.11f}, {-0.22f, 0.36f}, {-0.07f, 0.36f}, {-0.07f, 1.10f},
     { 0.07f, 1.10f}, { 0.07f, 0.42f}, { 0.22f, 0.42f}, { 0.22f, 1.11f}, { 0.36f, 1.10f},
     { 0.36f, 0.23f}, { 0.28f, 0.15f}, {-0.28f, 0.15f}, {-0.36f, 0.23f}
 };
@@ -286,6 +320,30 @@ static float distance_to_stop(float x, float y, int seg) {
     return d;
 }
 
+/* Where is the robot relative to segment 'seg' (P1 -> P2)?
+ *   *to_go = distance still to drive along the segment to P2 (< 0 = already past P2)
+ *   *side  = distance to the side of the segment line (> 0 = left of it)
+ * u = unit vector along the segment; to_go = (P2 - robot).u, side = cross(u, robot - P1). */
+static void segment_offsets(float x, float y, int seg, float *to_go, float *side) {
+    float P1_x = path[seg].x,     P1_y = path[seg].y;
+    float P2_x = path[seg + 1].x, P2_y = path[seg + 1].y;
+    float len = dist2d(P1_x, P1_y, P2_x, P2_y);
+    if (len < 1e-4f) {                           // zero-length segment: plain distance
+        *to_go = dist2d(x, y, P2_x, P2_y);
+        *side = 0.0f;
+        return;
+    }
+    float ux = (P2_x - P1_x) / len;
+    float uy = (P2_y - P1_y) / len;
+    *to_go = (P2_x - x) * ux + (P2_y - y) * uy;
+    *side  = ux * (y - P1_y) - uy * (x - P1_x);
+}
+
+/* How far the robot will still roll after a stop command at speed v (see STOP_ROLL_*). */
+static float stop_roll_m(float v) {
+    return clamp_f((v - STOP_ROLL_V0) * STOP_ROLL_PER_V, 0.0f, STOP_ROLL_MAX_M);
+}
+
 /* ===========================================================================
  * Step 1 - Lookahead point
  * ========================================================================= */
@@ -321,9 +379,17 @@ static bool find_L(float x, float y, int seg, float Ld, waypoint_t *L) {
         return true;
     }
 
-    // End of the segment is already inside the circle: we can't look past it
-    // (the caller moves on to the next segment for smooth corners), so aim at it.
-    if (dist2d(x, y, P2_x, P2_y) <= Ld) {
+    // Segment ends at a STOP point: treat the line as going on past P2 (t may be > 1).
+    // Then L always stays Ld ahead ON the line, also in the last few cm, and the robot
+    // drives straight along the line until the stop check fires. (Aiming at P2 itself
+    // made the robot swing back and forth around it: a point 3 cm away gives a huge
+    // curvature for a 1 cm side error.)
+    bool extend = is_stop_point(seg);
+    float t_max = extend ? 1e6f : 1.0f;
+
+    // Smooth corner: end of the segment already inside the circle: we can't look past
+    // it (the caller moves on to the next segment), so aim at it.
+    if (!extend && dist2d(x, y, P2_x, P2_y) <= Ld) {
         L->x = P2_x;
         L->y = P2_y;
         return true;
@@ -337,7 +403,7 @@ static bool find_L(float x, float y, int seg, float Ld, waypoint_t *L) {
 
     if (disc >= 0.0f) {
         float t = (-b + sqrtf(disc)) / (2.0f * a);   // crossing further along the path
-        if (t >= 0.0f && t <= 1.0f) {                // must be ON the segment
+        if (t >= 0.0f && t <= t_max) {               // ON the segment (or its extension)
             L->x = P1_x + t * dx;
             L->y = P1_y + t * dy;
             return true;
@@ -348,7 +414,7 @@ static bool find_L(float x, float y, int seg, float Ld, waypoint_t *L) {
     // closest to the robot (projection) and move Ld further along the segment.
     // Chasing that point brings the robot back onto the path at an angle.
     float t_proj = -(fx * dx + fy * dy) / a;               // projection of the robot, 0..1 on the segment
-    float t = clamp_f(t_proj + Ld / Tdistance, 0.0f, 1.0f);
+    float t = clamp_f(t_proj + Ld / Tdistance, 0.0f, t_max);
     L->x = P1_x + t * dx;
     L->y = P1_y + t * dy;
     return false;
@@ -633,7 +699,8 @@ static void calibration_run(void) {
            new_left, CAL_RSPEED, new_left / CAL_RSPEED, LEFT_GAIN);
     printf("Speed               : %.3f m/s at R=%d (%.0f motor units per m/s)\n",
            speed, CAL_RSPEED, CAL_RSPEED / speed);
-    printf("Overshoot after stop: %.3f m  -> STOP_MARGIN_M about %.3f\n", overshoot, overshoot);
+    printf("Overshoot after stop: %.3f m at R=%d  (compare with stop_roll_m(): %.3f)\n",
+           overshoot, CAL_RSPEED, stop_roll_m((float)CAL_RSPEED));
     printf("=======================================\n");
 }
 
@@ -741,11 +808,22 @@ int main(void) {
     bool done = false;                 // last waypoint reached
     absolute_time_t last_rx = get_absolute_time();   // time of the last valid-ID frame (for timeout)
 
+    /* Measured turn rate (for the rotation latency compensation). */
+    float turn_rate = 0.0f;                          // deg/s, > 0 = turning left
+    float prev_hdg = 0.0f, prev_x = 0.0f, prev_y = 0.0f;
+    absolute_time_t prev_hdg_time = get_absolute_time();
+    bool prev_hdg_valid = false;
+
     /* Stall rescue state (only used in ROTATE mode). */
     int32_t turn_boost = 0;                          // extra turn speed while stuck
     float stall_ref_hdg = 0.0f;                      // heading at the last stall check
     absolute_time_t stall_check = get_absolute_time();
     bool stall_ref_valid = false;                    // false = take a new reference first
+
+    /* "Close enough and not getting closer" state (see WAYPOINT_NEAR_M). */
+    float near_ref_to_go = 0.0f;                     // to_go at the last progress check
+    absolute_time_t near_check = get_absolute_time();
+    bool near_valid = false;                         // false = take a new reference first
 
     /* Stall rescue state for DRIVE mode. */
     float drive_ref_x = 0.0f, drive_ref_y = 0.0f;    // position at the last check
@@ -772,13 +850,53 @@ int main(void) {
             float y = lp.y;
             float heading = heading_deg(&lp);
 
+            /* --- Turn rate [deg/s] from this and the previous position ---
+             * Frames closer than 50 ms, or an exact repeat of the last pose within
+             * 300 ms (same camera image sent twice), would give a wrong rate of 0:
+             * keep the old rate and the old reference then. */
+            {
+                absolute_time_t now = get_absolute_time();
+                float dt = prev_hdg_valid ? absolute_time_diff_us(prev_hdg_time, now) / 1e6f : 1.0f;
+                bool repeat = prev_hdg_valid && heading == prev_hdg && x == prev_x && y == prev_y;
+                if (dt > 0.05f && !(repeat && dt < 0.3f)) {
+                    turn_rate = (prev_hdg_valid && dt < 0.5f) ? wrap_deg(heading - prev_hdg) / dt : 0.0f;
+                    prev_hdg = heading;
+                    prev_x = x;
+                    prev_y = y;
+                    prev_hdg_time = now;
+                    prev_hdg_valid = true;
+                }
+            }
+
             /* --- Segment bookkeeping: have we reached a stop point? --- */
-            float d_end = dist2d(x, y, path[seg + 1].x, path[seg + 1].y);
-            if (is_stop_point(seg) && d_end < WAYPOINT_TOL_M + STOP_MARGIN_M) {
+            float to_go, side;
+            segment_offsets(x, y, seg, &to_go, &side);
+            float roll = stop_roll_m(v_cmd);           // v_cmd = speed we are arriving with
+            bool reached = to_go < WAYPOINT_TOL_M + roll;
+
+            /* Close enough but no longer getting closer -> accept it (no endless creeping). */
+            bool gave_up = false;
+            if (!reached && is_stop_point(seg) && to_go < WAYPOINT_NEAR_M) {
+                if (!near_valid) {
+                    near_ref_to_go = to_go;
+                    near_check = make_timeout_time_ms(WAYPOINT_WAIT_MS);
+                    near_valid = true;
+                } else if (time_reached(near_check)) {
+                    if (near_ref_to_go - to_go < WAYPOINT_PROGRESS_M) {
+                        reached = gave_up = true;
+                    }
+                    near_ref_to_go = to_go;
+                    near_check = make_timeout_time_ms(WAYPOINT_WAIT_MS);
+                }
+            }
+
+            if (is_stop_point(seg) && reached) {
                 motors_set_speeds(0, 0);
                 moving = false;
-                printf("| -> WAYPOINT %d REACHED (%.3f, %.3f)\n",
-                       seg + 1, path[seg + 1].x, path[seg + 1].y);
+                near_valid = false;         // fresh progress check for the next waypoint
+                printf("| -> WAYPOINT %d REACHED (%.3f, %.3f) to_go=%.3f side=%.3f v=%.0f roll=%.3f%s\n",
+                       seg + 1, path[seg + 1].x, path[seg + 1].y, to_go, side, v_cmd, roll,
+                       gave_up ? " (close enough, no progress)" : "");
                 if (seg == LAST_SEG) {
                     done = true;            // that was the final waypoint
                 } else {
@@ -809,11 +927,17 @@ int main(void) {
             float alpha;   // angle of L from the nose [deg]
             float kappa = pure_pursuit(x, y, heading, L, &alpha);
 
+            /* Angle to L as it will be after the latency: the heading grows by
+             * turn_rate * ROTATE_LATENCY_S, so alpha shrinks by the same amount.
+             * Used only while rotating in place (exit decision + rotation speed). */
+            float alpha_pred = wrap_deg(alpha - turn_rate * ROTATE_LATENCY_S);
+
             /* --- Rotate in place or pursue? (with hysteresis) --- */
             if (mode == MODE_DRIVE && fabsf(alpha) > ROTATE_ENTER_DEG) {
                 mode = MODE_TURN;
-            } else if (mode == MODE_TURN && fabsf(alpha) < ROTATE_EXIT_DEG) {
-                mode = MODE_DRIVE;
+            } else if (mode == MODE_TURN &&
+                       (fabsf(alpha_pred) < ROTATE_EXIT_DEG || alpha_pred * alpha < 0.0f)) {
+                mode = MODE_DRIVE;   // lined up after the latency (or already turning past L)
             }
 
             /* Drive stall rescue: in DRIVE mode, if the robot moved less than
@@ -860,10 +984,13 @@ int main(void) {
                     stall_check = make_timeout_time_ms(TURN_STALL_MS);
                 }
 
-                int32_t s = rotate_in_place(alpha, turn_boost);
+                /* Speed from the predicted angle (slows down earlier); the direction
+                 * is the same as alpha's, because a sign change already ended ROTATE. */
+                int32_t s = rotate_in_place(alpha > 0 ? fabsf(alpha_pred) : -fabsf(alpha_pred),
+                                            turn_boost);
                 v_cmd = V_MIN;              // short lookahead when we start driving again
-                printf("-> ROTATE %s %ld%s\n", alpha > 0 ? "LEFT" : "RIGHT", (long)s,
-                       turn_boost > 0 ? " (stall boost)" : "");
+                printf("-> ROTATE %s %ld pred=%.1f rate=%.0f%s\n", alpha > 0 ? "LEFT" : "RIGHT",
+                       (long)s, alpha_pred, turn_rate, turn_boost > 0 ? " (stall boost)" : "");
             } else {
                 /* Left ROTATE mode: forget the stall rescue. */
                 turn_boost = 0;
