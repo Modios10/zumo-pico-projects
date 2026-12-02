@@ -35,7 +35,7 @@ pico_sdk_init()
 
 # Add executable. Default name is the project name, version 0.1
 
-add_executable(DSP_microphone DSP_microphone.c )
+add_executable(DSP_microphone DSP_microphone.c)
 
 pico_set_program_name(DSP_microphone "DSP_microphone")
 pico_set_program_version(DSP_microphone "0.1")
