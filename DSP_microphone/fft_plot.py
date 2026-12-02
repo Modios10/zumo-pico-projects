@@ -23,9 +23,10 @@ Protocol with the Pico:
 import csv, os, sys
 
 # ---- PUT YOUR CSV FILES HERE, then just run:  python3 fft_plot.py ----
-# Names are relative to the "tests" subfolder. ".csv" is optional.
+# Names are looked up inside "tests" and its subfolders. ".csv" is optional.
+# A subfolder can be given to save a new capture there, e.g. '03_filters/test1'.
 # Several files = several curves on the same plot.
-CSV_FILES = ['baseline.csv']
+CSV_FILES = ['before_toneA.csv', 'noise_toneA.csv']
 
 HERE  = os.path.dirname(os.path.abspath(__file__))
 TESTS = os.path.join(HERE, 'tests')          # all CSVs and PNGs live here
@@ -33,9 +34,16 @@ TESTS = os.path.join(HERE, 'tests')          # all CSVs and PNGs live here
 def csv_path(name):
     if name.lower().endswith('.csv'):
         name = name[:-4]
-    if not os.path.isabs(name):
-        name = os.path.join(TESTS, name)
-    return name + '.csv'
+    if os.path.isabs(name):
+        return name + '.csv'
+    direct = os.path.join(TESTS, name + '.csv')
+    if os.path.exists(direct):
+        return direct
+    target = os.path.basename(name) + '.csv'
+    for root, _, files in os.walk(TESTS):        # search the experiment subfolders
+        if target in files:
+            return os.path.join(root, target)
+    return direct                                # new file: tests/<name>.csv
 
 def read_capture(port, baud=115200, timeout=10):
     import serial                      # pyserial
@@ -88,7 +96,7 @@ def plot(names, tones=(1000, 1600), fmax=4000, save_png=False):
     plt.grid(alpha=0.3); plt.legend(); plt.tight_layout()
     if save_png:                                 # only after a new capture
         stems = [os.path.basename(csv_path(n))[:-4] for n in names]
-        png = os.path.join(TESTS, '_'.join(stems) + '.png')
+        png = os.path.join(os.path.dirname(csv_path(names[0])), '_'.join(stems) + '.png')   # next to the CSV
         plt.savefig(png, dpi=150)
         print('saved', png)
     plt.show()

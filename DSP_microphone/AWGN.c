@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <math.h>
-#include "noisex_data.h"      // nx_factory1[], nx_volvo[], NX_LEN, NX_SCALE
+#include "noise_data.h"      // nx_factory1[], nx_volvo[], NX_LEN, NX_SCALE
 
 // ---------------------------------------------------------------------------
 // 1) Uniform random numbers in (0, 1)  -- given, nothing to do

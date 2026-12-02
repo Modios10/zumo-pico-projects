@@ -1,129 +1,145 @@
 /*
- * DSP_microphone.c
- * Detects a 1000 Hz tone (Field A) or a 1600 Hz tone (Field B) with a mic on
- * GP26, using two methods side by side: Goertzel and FFT.
+ * DSP_microphone.c  -  CONTINUOUS capture version (no gaps)
  *
- * Goertzel works on short windows of G_N = 160 samples (10 ms). A field is
- * confirmed only when the same tone wins MORE than 4 consecutive windows.
- * The FFT is NOT computed all the time: only when 'f' is received over USB
- * (typed in the serial monitor, or sent by plot_fft_serial.py).
+ * The ADC runs at exactly 16 kHz and two DMA channels fill two buffers of G_N = 160 samples
+ * (10 ms) in ping-pong: while the CPU processes one buffer, the DMA is already filling the other.
+ * So EVERY sample is heard and the FIR / IIR filters run as a true continuous stream.
+ *
+ * For every 160-sample window:  remove DC -> add noise -> raw / FIR / IIR -> Goertzel on each path.
+ * A field is confirmed when the same tone wins MORE than 4 consecutive windows (streak kept per path).
+ *
+ * Keys over USB:  n = next noise level    f = FFT (raw, FIR, IIR from the same 1024 samples, one CSV)
+ *                  a / b = HIT-RATE test: play tone A (or B) and press the key; for 10 s it counts, per path,
+ *                          the windows where the CONFIRMED field is the right one (SNR stress curve)
  */
-
 #include <stdio.h>
 #include <math.h>
 #include "pico/stdlib.h"
 #include "hardware/adc.h"
 #include "hardware/dma.h"
+#include "hardware/irq.h"
+#include "noise.h"          // noise_mix(), sigma_for_snr()   (REQ-AUD-03)
+#include "fir.h"            // multi-band FIR                  (REQ-AUD-04)
+#include "iir.h"            // Butterworth IIR band-passes     (REQ-AUD-05)
 
 // ============================================================================
 // SETTINGS
 // ============================================================================
-#define FS_HZ         16000      // sample rate (must be > 2 x 1600 Hz, Nyquist)
-#define ADC_CLOCK_HZ  48000000   // ADC clock (48 MHz on the RP2350 / Pico 2 W)
-#define N             1024       // FFT block: 64 ms, bins 15.6 Hz apart
-#define F_A           1000.0f    // Field A tone (Hz)
-#define F_B           1600.0f    // Field B tone (Hz)
-#define TEST_MODE     0          // 1 = use test_signal() instead of the mic
-#define THRESHOLD     2000.0f    // min |X| for the FFT (N = 1024) to count as "tone present"
+#define FS_HZ         16000
+#define ADC_CLOCK_HZ  48000000
+#define N             1024       // FFT length (the last 64 ms of every path are kept for it)
+#define F_A           1000.0f
+#define F_B           1600.0f
+#define REF_AMP       200.0f     // reference tone amplitude (ADC counts) the SNR levels are defined against
+#define THRESHOLD     2000.0f    // same tone level as before, defined for N = 1024
+#define G_N           160        // Goertzel window: 10 ms
+#define MIN_WINDOWS   4          // tone must win MORE than 4 windows in a row (>= 5)
+#define G_THRESHOLD   (THRESHOLD * G_N / N)
+#define IIR_BW        100.0
+#define PRINT_EVERY   10         // print one status line every 10 windows (100 ms)
+#define HIT_WINDOWS   1000       // hit-rate test length: 1000 windows = 10 s
 
-// --- Goertzel windows (NEW) ---
-#define G_N           160                    // Goertzel window: 10 ms, bins 100 Hz apart (k = 10, 16)
-#define G_WINDOWS     (N / G_N)              // 6 consecutive windows inside each 1024-sample block
-#define MIN_WINDOWS   4                      // tone must win MORE than 4 windows in a row (>= 5)
-#define G_THRESHOLD   (THRESHOLD * G_N / N)  // same tone level as THRESHOLD, scaled to 160 samples
-#define BAR_FULL      (10.0f * G_THRESHOLD)  // display only: a full bar = 10 x the threshold
+enum { P_RAW = 0, P_FIR = 1, P_IIR = 2, NPATH = 3 };
+static const char *PATH_NAME[NPATH] = { "raw", "FIR", "IIR" };
 
 // ============================================================================
-// BUFFERS
+// CONTINUOUS CAPTURE: ADC -> 2 DMA channels in ping-pong
+//   channel 0 fills dma_buf[0], then AUTOMATICALLY starts channel 1 (dma_buf[1]),
+//   which starts channel 0 again ... with no gap. The interrupt only re-arms the
+//   write address of the channel that finished and counts finished windows.
 // ============================================================================
-uint16_t block[N];    // raw ADC samples (0..4095), filled by the DMA
-float    x[N];        // samples with the DC offset removed (centred on 0)
-float    re[N];       // FFT: real part of X(k)
-float    im[N];       // FFT: imaginary part of X(k)
-float    A[N / 2 + 1];// FFT: magnitude |X(k)|, k = 0 .. N/2
+static uint16_t dma_buf[2][G_N];
+static int      dma_ch[2];
+static volatile uint32_t windows_done = 0;
+
+static void dma_irq_handler(void) {
+    for (int i = 0; i < 2; i++) {
+        if (dma_hw->ints0 & (1u << dma_ch[i])) {
+            dma_hw->ints0 = 1u << dma_ch[i];                          // acknowledge
+            dma_channel_set_write_addr(dma_ch[i], dma_buf[i], false);  // ready for its next turn
+            windows_done++;
+        }
+    }
+}
+
+static void capture_start(void) {
+    adc_init();
+    adc_gpio_init(26);
+    adc_select_input(0);
+    adc_fifo_setup(true, true, 1, false, false);       // FIFO on, DMA request on, 12-bit
+    adc_set_clkdiv(ADC_CLOCK_HZ / FS_HZ - 1);          // exactly 16 kHz
+
+    for (int i = 0; i < 2; i++) dma_ch[i] = dma_claim_unused_channel(true);
+    for (int i = 0; i < 2; i++) {
+        dma_channel_config c = dma_channel_get_default_config(dma_ch[i]);
+        channel_config_set_transfer_data_size(&c, DMA_SIZE_16);
+        channel_config_set_read_increment(&c, false);
+        channel_config_set_write_increment(&c, true);
+        channel_config_set_dreq(&c, DREQ_ADC);
+        channel_config_set_chain_to(&c, dma_ch[1 - i]);                // ping-pong
+        dma_channel_configure(dma_ch[i], &c, dma_buf[i], &adc_hw->fifo, G_N, false);
+        dma_channel_set_irq0_enabled(dma_ch[i], true);
+    }
+    irq_set_exclusive_handler(DMA_IRQ_0, dma_irq_handler);
+    irq_set_enabled(DMA_IRQ_0, true);
+
+    adc_fifo_drain();
+    dma_channel_start(dma_ch[0]);
+    adc_run(true);
+}
 
 // ============================================================================
 // GOERTZEL - strength of ONE frequency
 // ============================================================================
 float goertzel(const float *x, int n, float freq, float fs) {
-    float k = freq * n / fs;                                 // bin: with n = 160 -> 1000 Hz = 10, 1600 Hz = 16
-    float coeff = 2.0f * cosf(2.0f * (float)M_PI * k / n);   // tunes the resonator to 'freq'
-
+    float k = freq * n / fs;
+    float coeff = 2.0f * cosf(2.0f * (float)M_PI * k / n);
     float s1 = 0.0f, s2 = 0.0f;
     for (int i = 0; i < n; i++) {
-        float s = x[i] + coeff * s1 - s2;   // grows only if x[] contains 'freq'
+        float s = x[i] + coeff * s1 - s2;
         s2 = s1;
         s1 = s;
     }
-
-    float power = s1 * s1 + s2 * s2 - coeff * s1 * s2;      // |X|^2
-    return sqrtf(power);                                     // |X|
+    float power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    return sqrtf(power);
 }
 
 // ============================================================================
-// TEST SIGNAL - cos(2*pi*f1*n) + cos(2*pi*f2*n), f = F / Fs (cycles/sample)
-// ============================================================================
-float test_signal(int n) {
-    float f1 = F_A / FS_HZ;
-    float f2 = F_B / FS_HZ;
-    return cosf(2.0f * (float)M_PI * f1 * n) + cosf(2.0f * (float)M_PI * f2 * n);
-}
-
-// ============================================================================
-// FFT (radix-2) - X(k) for ALL bins
-//   X(k)       = G(k) + W^k * H(k)     G = DFT of even samples
-//   X(k + N/2) = G(k) - W^k * H(k)     H = DFT of odd samples
-// In: re = x(n), im = 0      Out: X(k) = re[k] + j*im[k]
+// FFT (radix-2), same as before
 // ============================================================================
 void fft(float *re, float *im, int n) {
-    // --- 1) bit-reversal reorder ---
     int bits = 0;
-    while ((1 << bits) < n) bits++;                          // log2(N) = 10
-
+    while ((1 << bits) < n) bits++;
     for (int i = 0; i < n; i++) {
         int j = 0;
         for (int b = 0; b < bits; b++)
-            if (i & (1 << b)) j |= 1 << (bits - 1 - b);      // j = i with bits reversed
-        if (i < j) {                                         // swap each pair only once
+            if (i & (1 << b)) j |= 1 << (bits - 1 - b);
+        if (i < j) {
             float t = re[i]; re[i] = re[j]; re[j] = t;
             t = im[i]; im[i] = im[j]; im[j] = t;
         }
     }
-
-    // --- 2) butterflies: build DFTs of size 2, 4, 8 ... N ---
     for (int size = 2; size <= n; size *= 2) {
         int half = size / 2;
-
         for (int k = 0; k < half; k++) {
-            float wr =  cosf(2.0f * (float)M_PI * k / size); // twiddle W = cos - j*sin
+            float wr =  cosf(2.0f * (float)M_PI * k / size);
             float wi = -sinf(2.0f * (float)M_PI * k / size);
-
             for (int start = 0; start < n; start += size) {
-                int g = start + k;                           // G(k)
-                int h = g + half;                            // H(k)
-
-                float tr = wr * re[h] - wi * im[h];          // W * H(k)
+                int g = start + k, h = g + half;
+                float tr = wr * re[h] - wi * im[h];
                 float ti = wr * im[h] + wi * re[h];
-
-                re[h] = re[g] - tr;                          // X(k+half) = G - W*H (before G changes)
-                im[h] = im[g] - ti;
-                re[g] = re[g] + tr;                          // X(k)      = G + W*H
-                im[g] = im[g] + ti;
+                re[h] = re[g] - tr;  im[h] = im[g] - ti;
+                re[g] = re[g] + tr;  im[g] = im[g] + ti;
             }
         }
     }
 }
 
-// ============================================================================
-// HELPERS
-// ============================================================================
+int bin_of(float F) { return (int)(F * N / FS_HZ + 0.5f); }
 
-// Hz -> nearest FFT bin (k = F * N / Fs)
-int bin_of(float F) {
-    return (int)(F * N / FS_HZ + 0.5f);
-}
-
-// Decision for one measurement: louder than 'thr' and 2x the other tone
+// ============================================================================
+// DETECTOR: one decision per window, streak counted per path across windows
+// ============================================================================
 enum { NOTHING = 0, FIELD_A = 1, FIELD_B = 2 };
 const char *NAME[] = { "nothing", "FIELD A", "FIELD B" };
 
@@ -133,36 +149,68 @@ int decide(float a, float b, float thr) {
     return NOTHING;
 }
 
-// Precise frequency of a peak between two bins (uses how the energy leaks)
-float peak_freq(int k) {
-    float left = A[k - 1], mid = A[k], right = A[k + 1];
-    float d;
-    if (right > left) d =  right / (mid + right);
-    else              d = -left  / (mid + left);
-    return (k + d) * FS_HZ / N;                              // F = k * Fs / N
+typedef struct { int runA, runB; } streak_t;
+
+// Goertzel on one 160-sample window; returns the CONFIRMED field (streak > MIN_WINDOWS) for this path
+int detect_window(streak_t *s, const float *xw) {
+    float gA = goertzel(xw, G_N, F_A, FS_HZ);
+    float gB = goertzel(xw, G_N, F_B, FS_HZ);
+    int win = decide(gA, gB, G_THRESHOLD);
+    s->runA = (win == FIELD_A) ? s->runA + 1 : 0;      // one bad window resets the streak
+    s->runB = (win == FIELD_B) ? s->runB + 1 : 0;
+    return (s->runA > MIN_WINDOWS) ? FIELD_A : (s->runB > MIN_WINDOWS) ? FIELD_B : NOTHING;
 }
 
-// 3 strongest peaks (bins louder than both neighbours)
-#define TOP 3
-void find_top_peaks(int top_k[TOP]) {
-    for (int i = 0; i < TOP; i++) top_k[i] = 0;
-    for (int k = 2; k < N / 2; k++) {
-        if (A[k] > A[k - 1] && A[k] >= A[k + 1]) {           // local maximum
-            for (int i = 0; i < TOP; i++) {                  // insert sorted
-                if (top_k[i] == 0 || A[k] > A[top_k[i]]) {
-                    for (int m = TOP - 1; m > i; m--) top_k[m] = top_k[m - 1];
-                    top_k[i] = k;
-                    break;
-                }
-            }
+// ============================================================================
+// NOISE CONTROL (REQ-AUD-03): press 'n' to step through the levels (99 = OFF)
+// ============================================================================
+static const float SNR_LEVELS[] = { 99.0f, 0.0f, -5.0f };
+#define N_LEVELS (int)(sizeof SNR_LEVELS / sizeof SNR_LEVELS[0])
+static int   snr_idx = 0;
+static float sigma   = 0.0f;
+static char  noise_tag[24];
+
+void set_noise(int idx) {
+    snr_idx = idx;
+    if (SNR_LEVELS[idx] >= 99.0f) {
+        sigma = 0.0f;
+        snprintf(noise_tag, sizeof noise_tag, "noise OFF");
+    } else {
+        sigma = sigma_for_snr(REF_AMP, SNR_LEVELS[idx]);
+        snprintf(noise_tag, sizeof noise_tag, "noise %+.0f dB", SNR_LEVELS[idx]);
+    }
+    printf("\n*** %s (sigma = %.1f counts) ***\n", noise_tag, sigma);
+}
+
+// ============================================================================
+// BUFFERS
+// ============================================================================
+static float hist[NPATH][N];       // the last 1024 samples of each path (circular), for the FFT
+static int   hpos = 0;             // next write position in hist[]
+static float re_[N], im_[N];
+static float dbs[NPATH][N / 2 + 1];
+
+static void do_fft(void) {
+    float mag[NPATH][N / 2 + 1];
+    uint64_t t0 = time_us_64();
+    for (int p = 0; p < NPATH; p++) {
+        for (int i = 0; i < N; i++) { re_[i] = hist[p][(hpos + i) % N]; im_[i] = 0.0f; }   // oldest -> newest
+        fft(re_, im_, N);
+        for (int k = 0; k <= N / 2; k++) {
+            mag[p][k] = sqrtf(re_[k] * re_[k] + im_[k] * im_[k]);
+            dbs[p][k] = 20.0f * log10f(mag[p][k] + 1e-6f);
         }
     }
-}
-
-// Bar of '#' (30 = max)
-void print_bar(float value, float max) {
-    int len = (max > 0.0f) ? (int)(30.0f * value / max) : 0;   // whole characters only
-    for (int i = 0; i < len; i++) putchar('#');
+    uint64_t t_fft = time_us_64() - t0;
+    printf("\nFFT of the last %d samples (%.1f Hz per bin), 3 FFTs in %llu us\n", N, (float)FS_HZ / N, t_fft);
+    for (int p = 0; p < NPATH; p++)
+        printf("   %-3s: %4.0f Hz %9.0f   %4.0f Hz %9.0f\n", PATH_NAME[p],
+               F_A, mag[p][bin_of(F_A)], F_B, mag[p][bin_of(F_B)]);
+    // ONE csv with 3 columns: plot_fft_serial.py draws one curve per column
+    printf("FFT_BEGIN\nf_hz,raw_db,fir_db,iir_db\n");
+    for (int k = 0; k <= N / 2; k++)
+        printf("%.2f,%.2f,%.2f,%.2f\n", (float)k * FS_HZ / N, dbs[P_RAW][k], dbs[P_FIR][k], dbs[P_IIR][k]);
+    printf("FFT_END\n\n");
 }
 
 // ============================================================================
@@ -171,110 +219,135 @@ void print_bar(float value, float max) {
 int main() {
     stdio_init_all();
 
-    // --- ADC: GP26 at 16 kHz ---
-    adc_init();
-    adc_gpio_init(26);                        // GPIO number
-    adc_select_input(0);                      // ADC input 0 = GP26
-    adc_fifo_setup(true, true, 1, false, false);   // FIFO on, DMA request on, 12-bit
-    adc_set_clkdiv(ADC_CLOCK_HZ / FS_HZ - 1); // 48 MHz / 3000 = 16 kHz
+    // --- FILTERS: designed ONCE, they never restart ---
+    design_fir();
+    static fir_t fir;
+    fir_reset(&fir);
+    biquad_d dA[2], dB[2]; biquad_t bandA[2], bandB[2];
+    design_bandpass(dA, F_A, IIR_BW);
+    design_bandpass(dB, F_B, IIR_BW);
+    for (int i = 0; i < 2; i++) { biquad_init(&bandA[i], &dA[i]); biquad_init(&bandB[i], &dB[i]); }
 
-    // --- DMA: ADC FIFO -> block[] ---
-    int ch = dma_claim_unused_channel(true);
-    dma_channel_config c = dma_channel_get_default_config(ch);
-    channel_config_set_transfer_data_size(&c, DMA_SIZE_16);
-    channel_config_set_read_increment(&c, false);  // always read the FIFO
-    channel_config_set_write_increment(&c, true);  // block[0], block[1], ...
-    channel_config_set_dreq(&c, DREQ_ADC);         // paced by the ADC (16 kHz)
+    sleep_ms(2000);                                  // time to open the serial monitor
+    printf("FIR: %d taps | IIR: 2 + 2 biquads (BW %.0f Hz) | continuous capture, window %d samples\n",
+           FIR_TAPS, IIR_BW, G_N);
+
+    capture_start();
+
+    // --- measure the microphone DC offset: 0.5 s (50 windows) ---
+    uint32_t consumed = 0;
+    float dc = 0.0f;
+    for (int b = 0; b < 50; b++) {
+        while (windows_done == consumed) tight_loop_contents();
+        const uint16_t *buf = dma_buf[consumed & 1];
+        for (int i = 0; i < G_N; i++) dc += buf[i];
+        consumed++;
+    }
+    dc /= 50.0f * G_N;
+    printf("Mic DC offset = %.0f counts (%.2f V)   [should be about 2048 / 1.65 V]\n", dc, dc * 3.3f / 4096.0f);
+    set_noise(0);
+
+    // hit-rate test state: expect = NOTHING (no test running), FIELD_A or FIELD_B
+    int      expect = NOTHING;
+    uint32_t hit_n = 0, hits[NPATH] = {0, 0, 0}, wrong[NPATH] = {0, 0, 0};
+
+    float    x[G_N], xf[G_N], xi[G_N];
+    streak_t st[NPATH] = {{0, 0}, {0, 0}, {0, 0}};
+    int      dec[NPATH] = { NOTHING, NOTHING, NOTHING };
+    uint32_t overruns = 0, nwin = 0;
+    uint32_t t_noise = 0, t_fir = 0, t_iir = 0, t_det = 0, t_busy_max = 0;
 
     while (true) {
-        // --- 1) CAPTURE 1024 samples (64 ms) ---
-        adc_fifo_drain();
-        dma_channel_configure(ch, &c, block, &adc_hw->fifo, N, true);
-        adc_run(true);
-        dma_channel_wait_for_finish_blocking(ch);
-        adc_run(false);
+        // --- 1) wait for the next 160-sample window ---
+        while (windows_done == consumed) tight_loop_contents();
+        uint32_t produced = windows_done;
+        if (produced - consumed > 1) {                   // the CPU was too slow: windows were lost
+            overruns += produced - consumed - 1;
+            consumed = produced - 1;
+        }
+        const uint16_t *buf = dma_buf[consumed & 1];
+        consumed++;
+        uint32_t t0 = time_us_32();
 
-        // --- 2) REMOVE DC OFFSET ---
+        // --- 2) remove DC + inject noise (REQ-AUD-03) ---
         float mean = 0.0f;
-        for (int i = 0; i < N; i++) mean += block[i];
-        mean /= N;
-        for (int i = 0; i < N; i++) x[i] = block[i] - mean;   // centre on 0
-
-#if TEST_MODE
-        for (int i = 0; i < N; i++) x[i] = test_signal(i);
-#endif
-
-        // --- 3) GOERTZEL on 6 consecutive windows of 160 samples (10 ms each) ---
-        float sumA = 0.0f, sumB = 0.0f;    // to average the strength over the block
-        int   win[G_WINDOWS];
-        int   runA = 0, runB = 0;          // current streak of consecutive windows
-        int   bestA = 0, bestB = 0;        // longest streak in this block
-
-        uint64_t t0 = time_us_64();
-        for (int w = 0; w < G_WINDOWS; w++) {
-            const float *xw = &x[w * G_N];                 // window w starts at sample w*160
-            float gA = goertzel(xw, G_N, F_A, FS_HZ);
-            float gB = goertzel(xw, G_N, F_B, FS_HZ);
-            sumA += gA;
-            sumB += gB;
-            win[w] = decide(gA, gB, G_THRESHOLD);
-
-            runA = (win[w] == FIELD_A) ? runA + 1 : 0;     // one bad window resets the streak
-            runB = (win[w] == FIELD_B) ? runB + 1 : 0;
-            if (runA > bestA) bestA = runA;
-            if (runB > bestB) bestB = runB;
+        for (int i = 0; i < G_N; i++) {
+            mean += buf[i];
+            x[i] = (float)buf[i] - dc;
+            if (sigma > 0.0f) x[i] += sigma * noise_mix();
         }
-        int g_decision = (bestA > MIN_WINDOWS) ? FIELD_A
-                       : (bestB > MIN_WINDOWS) ? FIELD_B : NOTHING;
-        uint64_t t_goertzel = time_us_64() - t0;
-        float mA = sumA / G_WINDOWS;       // how present is each tone (average |X|)
-        float mB = sumB / G_WINDOWS;
+        mean /= G_N;
+        uint32_t t1 = time_us_32();
 
-        // --- 4) PRINT: ADC level, how present each tone is, and the decision ---
-        printf("ADC %4.0f (%.2f V) | A %4.0f Hz %7.0f (%5.1fx) ", mean, mean * 3.3f / 4096.0f, F_A, mA, mA / G_THRESHOLD);
-        print_bar(mA > BAR_FULL ? BAR_FULL : mA, BAR_FULL);
-        printf(" | B %4.0f Hz %7.0f (%5.1fx) ", F_B, mB, mB / G_THRESHOLD);
-        print_bar(mB > BAR_FULL ? BAR_FULL : mB, BAR_FULL);
-        if (g_decision == NOTHING) printf(" | nothing  [%llu us]\n", t_goertzel);
-        else                       printf(" | >>> %s <<<  (streak %d)  [%llu us]\n", NAME[g_decision],
-                                          g_decision == FIELD_A ? bestA : bestB, t_goertzel);
+        // --- 3) the filters, sample by sample ---
+        for (int i = 0; i < G_N; i++) xf[i] = fir_process(&fir, x[i]);
+        uint32_t t2 = time_us_32();
+        for (int i = 0; i < G_N; i++) xi[i] = band_process(bandA, 2, x[i]) + band_process(bandB, 2, x[i]);
+        uint32_t t3 = time_us_32();
 
-        // --- 5) FFT: only ONCE, when the character 'f' arrives over USB ---
-        int key = getchar_timeout_us(0);          // returns immediately; negative if nothing was received
-        if (key == 'f') {
-            t0 = time_us_64();
-            for (int i = 0; i < N; i++) {
-                re[i] = x[i];
-                im[i] = 0.0f;                     // real input -> imaginary part 0
+        // --- 4) same detector on the three paths ---
+        dec[P_RAW] = detect_window(&st[P_RAW], x);
+        dec[P_FIR] = detect_window(&st[P_FIR], xf);
+        dec[P_IIR] = detect_window(&st[P_IIR], xi);
+        for (int i = 0; i < G_N; i++) {                  // keep the last 1024 samples of every path for the FFT
+            hist[P_RAW][(hpos + i) % N] = x[i];
+            hist[P_FIR][(hpos + i) % N] = xf[i];
+            hist[P_IIR][(hpos + i) % N] = xi[i];
+        }
+        hpos = (hpos + G_N) % N;
+        uint32_t t4 = time_us_32();
+
+        // --- 4b) hit-rate test: count the windows whose CONFIRMED field is right / wrong ---
+        if (expect != NOTHING) {
+            for (int p = 0; p < NPATH; p++) {
+                if (dec[p] == expect) hits[p]++;
+                else if (dec[p] != NOTHING) wrong[p]++;          // the OTHER field was confirmed
             }
-            fft(re, im, N);
-            for (int k = 0; k <= N / 2; k++)
-                A[k] = sqrtf(re[k] * re[k] + im[k] * im[k]);   // |X(k)|
-            uint64_t t_fft = time_us_64() - t0;
-
-            float fA = A[bin_of(F_A)];            // bin 64
-            float fB = A[bin_of(F_B)];            // bin 102
-
-            int top_k[TOP];
-            find_top_peaks(top_k);
-
-            printf("\nFFT of this block (%d samples, %.1f Hz per bin), computed in %llu us\n", N, (float)FS_HZ / N, t_fft);
-            printf("   %4.0f Hz: %9.0f   %4.0f Hz: %9.0f   decision: %s\n", F_A, fA, F_B, fB,
-                   NAME[decide(fA, fB, THRESHOLD)]);
-            float top_max = (top_k[0] > 0) ? A[top_k[0]] : 0.0f;
-            for (int i = 0; i < TOP; i++) {
-                int k = top_k[i];
-                if (k == 0 || A[k] < 0.05f * top_max) break;   // skip tiny peaks
-                printf("   peak %d: %7.1f Hz  |X| = %8.0f\n", i + 1, peak_freq(k), A[k]);
+            if (++hit_n == HIT_WINDOWS) {
+                printf("\nHIT RATE | tone %s | %-11s | raw %5.1f %% | FIR %5.1f %% | IIR %5.1f %%"
+                       " | wrong field: raw %lu FIR %lu IIR %lu of %d windows\n",
+                       NAME[expect], noise_tag,
+                       100.0f * hits[P_RAW] / HIT_WINDOWS, 100.0f * hits[P_FIR] / HIT_WINDOWS,
+                       100.0f * hits[P_IIR] / HIT_WINDOWS,
+                       (unsigned long)wrong[P_RAW], (unsigned long)wrong[P_FIR], (unsigned long)wrong[P_IIR],
+                       HIT_WINDOWS);
+                printf("HIT_CSV,%s,%s,%.1f,%.1f,%.1f\n\n", expect == FIELD_A ? "A" : "B", noise_tag,
+                       100.0f * hits[P_RAW] / HIT_WINDOWS, 100.0f * hits[P_FIR] / HIT_WINDOWS,
+                       100.0f * hits[P_IIR] / HIT_WINDOWS);
+                expect = NOTHING;
             }
-
-            // spectrum in dB, the format plot_fft_serial.py expects
-            printf("FFT_BEGIN\nf_hz,db\n");
-            for (int k = 0; k <= N / 2; k++)
-                printf("%.2f,%.2f\n", (float)k * FS_HZ / N, 20.0f * log10f(A[k] + 1e-6f));
-            printf("FFT_END\n\n");
         }
 
-        sleep_ms(100);
+        t_noise += t1 - t0;  t_fir += t2 - t1;  t_iir += t3 - t2;  t_det += t4 - t3;
+        if (t4 - t0 > t_busy_max) t_busy_max = t4 - t0;
+
+        // --- 5) every 100 ms: one status line (averages over the last PRINT_EVERY windows) ---
+        if (expect == NOTHING && ++nwin % PRINT_EVERY == 0) {     // no status lines while a hit-rate test runs
+            float k = 1.0f / (PRINT_EVERY * G_N);        // us per SAMPLE = total us / samples
+            float us_fir = t_fir * k, us_iir = t_iir * k;
+            printf("%-11s | ADC %4.0f (%.2f V) | raw: %-7s | FIR: %-7s | IIR: %-7s"
+                   " | FIR %.2f us/sample (%4.1f%% CPU) | IIR %.2f us/sample (%4.1f%% CPU)"
+                   " | worst window %lu of 10000 us | lost windows %lu\n",
+                   noise_tag, mean, mean * 3.3f / 4096.0f,
+                   NAME[dec[P_RAW]], NAME[dec[P_FIR]], NAME[dec[P_IIR]],
+                   us_fir, 100.0f * us_fir / 62.5f, us_iir, 100.0f * us_iir / 62.5f,
+                   (unsigned long)t_busy_max, (unsigned long)overruns);
+            t_noise = t_fir = t_iir = t_det = 0;  t_busy_max = 0;
+
+            // --- 6) keys (checked only here, so printing never starves the capture) ---
+            int key = getchar_timeout_us(0);
+            if (key == 'n') set_noise((snr_idx + 1) % N_LEVELS);
+            if (key == 'a' || key == 'b') {                  // start a 10 s hit-rate test
+                expect = (key == 'a') ? FIELD_A : FIELD_B;
+                hit_n = 0;
+                for (int p = 0; p < NPATH; p++) hits[p] = wrong[p] = 0;
+                printf("\nHit-rate test: tone %s expected, %s, %d s... keep the tone playing\n",
+                       NAME[expect], noise_tag, HIT_WINDOWS * G_N / FS_HZ);
+            }
+            if (key == 'f') {
+                do_fft();
+                consumed = windows_done;                 // printing 3 spectra takes long: skip the windows it missed
+            }
+        }
     }
 }
