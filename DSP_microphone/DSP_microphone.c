@@ -162,9 +162,9 @@ int detect_window(streak_t *s, const float *xw) {
 }
 
 // ============================================================================
-// NOISE CONTROL (REQ-AUD-03): press 'n' to step through the levels (99 = OFF)
+// NOISE CONTROL (REQ-AUD-03): press 'n' to step through OFF, +10, +5, 0, -5 dB
 // ============================================================================
-static const float SNR_LEVELS[] = { 99.0f, 0.0f, -5.0f };
+static const float SNR_LEVELS[] = { 99.0f, 10.0f, 5.0f, 0.0f, -5.0f };   // 99 = noise OFF
 #define N_LEVELS (int)(sizeof SNR_LEVELS / sizeof SNR_LEVELS[0])
 static int   snr_idx = 0;
 static float sigma   = 0.0f;

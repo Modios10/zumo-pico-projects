@@ -1,7 +1,11 @@
 tag,tone,noise,raw_pct,fir_pct,iir_pct
 HIT_CSV,A,noise OFF,100.0,100.0,100.0
-HIT_CSV,B,noise OFF,99.5,100.0,99.5
-HIT_CSV,A,noise +0 dB,97.0,99.5,98.5
-HIT_CSV,B,noise +0 dB,100.0,100.0,100.0
-HIT_CSV,A,noise -5 dB,69.3,91.6,86.3
-HIT_CSV,B,noise -5 dB,93.3,98.5,98.5
+HIT_CSV,B,noise OFF,100.0,100.0,100.0
+HIT_CSV,A,noise +10 dB,99.5,100.0,100.0
+HIT_CSV,B,noise +10 dB,93.8,97.9,96.3
+HIT_CSV,A,noise +5 dB,100.0,100.0,100.0
+HIT_CSV,B,noise +5 dB,97.5,100.0,100.0
+HIT_CSV,A,noise +0 dB,95.5,100.0,98.5
+HIT_CSV,B,noise +0 dB,95.0,99.6,99.2
+HIT_CSV,A,noise -5 dB,78.0,95.4,87.4
+HIT_CSV,B,noise -5 dB,71.2,88.6,86.7
