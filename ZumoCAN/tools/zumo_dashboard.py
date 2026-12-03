@@ -11,8 +11,10 @@ It shows:
             motor speed (RPP v) over time
   * INFO  : run time, mode, route, waypoints reached + split times, distance
             driven, average / top speed, events (tones, commands, ...)
-  * WI-FI : the Pico 2 W link and the strip measurements
+  * WI-FI : the Pico 2 W link and the strip measurements (live state + results)
   * START / STOP buttons: start the route or stop the Zumo from the PC
+  * MEASURE STRIP button: the Zumo measures the grey strip it is standing on
+    (STOP cancels it). Every result is also saved in logs/strips_<date>.csv
 
 Data sources (live mode uses both at the same time):
   * USB serial (COM7): the Zumo's full log (most detail, needs the cable)
@@ -22,6 +24,9 @@ Data sources (live mode uses both at the same time):
 
 Path of a START click:
   dashboard --UDP 5002--> Pico 2 W --CAN 0x210--> Zumo (same as pressing button A)
+Path of a MEASURE STRIP click and its result:
+  dashboard --UDP 5002 "strip"--> Pico 2 W --CAN 0x210 D0=3--> Zumo
+  Zumo --CAN 0x205 progress, 0x202 result--> Pico 2 W --UDP 5001--> dashboard
 Tones (no dashboard needed): Pico microphone --CAN 0x201--> Zumo
   tone A 1000 Hz -> straight to the barn and park, tone B 1600 Hz -> waypoint 1
 
@@ -31,6 +36,7 @@ Usage (from this folder):
   python zumo_dashboard.py --port COM5        # other serial port
   python zumo_dashboard.py --pico-ip 192.168.1.40   # if the heartbeat never arrives
   python zumo_dashboard.py --list             # show the serial ports
+  python zumo_dashboard.py --strip-max-mm 1300 --strip-timeout 15 --strip-speed 1000
   python zumo_dashboard.py --replay logs/zumo_20261203_101500.log [--rate 2]
 
 Close the VS Code serial monitor first: only ONE program can open the port.
@@ -47,15 +53,24 @@ Wi-Fi contract (see wifi_LocalPositioning.c, keep both equal):
     {"dev":"zumo15","type":"zumo","x_mm":-123,"y_mm":1050,"hdg10":123,"wp":3,"mode":2,
      "v":1500,"run_ds":123,"last":2,"reached":2,"route":0,"flags":19}   Zumo telemetry, 5/s
         mode  : 0 waiting 1 rotate 2 drive 3 stopped 4 marker lost 5 no position
-                6 parking 7 done
-        route : 0 full 1 barn (tone A) 2 waypoint 1 (tone B)
-        flags : bit0 running, bit1 position valid, bit2 finished, bits 4-7 run number
+                6 parking 7 done 8 strip measuring
+        route : 0 full 1 barn (tone A) 2 waypoint 1 (tone B) 3 strip measurement
+        flags : bit0 running, bit1 position valid, bit2 finished, bit3 tones on,
+                bits 4-7 run number
     {"dev":"zumo15","type":"tone","tone":1,"event":5,"strength":900}   tone 0 = ended
     {"dev":"zumo15","type":"ack","cmd":"start","id":7,"can":1}          can 0 = no CAN ACK
     {"dev":"zumo15","type":"strip","seq":17,"status":0,"distance_01mm":12345,
      "duration_ms":850,"exit_mask":5}                                   (also accepted without "dev")
+        status: 0 OK 1 TIMEOUT 2 NO_STRIP 3 ABORTED   (sent 3 times, same seq)
+    {"dev":"zumo15","type":"strip_live","seq":17,"phase":2,"distance_01mm":5230,
+     "elapsed_ms":2100,"mask":0}     progress, 10/s while measuring
+        phase : 1 reference 2 driving 3 edge being confirmed 4 done 5 corner turn; side = 1-4
+    {"dev":"zumo15","type":"strip_side","seq":17,"side":2,"distance_01mm":5012,
+     "duration_ms":3500,"exit_mask":31}   one per finished side of the square
+        (the "strip" result then carries the TOTAL and "sides" = sides measured)
   PC -> Pico, UDP port 5002 (the Pico's IP comes from its heartbeat):
     {"dev":"zumo15","cmd":"start","id":7}   {"dev":"zumo15","cmd":"stop","id":8}
+    {"dev":"zumo15","cmd":"strip","id":9,"max_mm":1400,"timeout_s":20,"speed":1200}
     {"dev":"zumo15","cmd":"hello"}  every 2 s: the Pico then sends to this PC
                                     directly instead of broadcasting.
   A non-JSON line received on 5001 is treated like a line of the serial log.
@@ -75,6 +90,7 @@ import sys
 import textwrap
 import threading
 import time
+import logging
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -84,6 +100,9 @@ import numpy as np
 from matplotlib.animation import FuncAnimation
 from matplotlib.collections import LineCollection
 from matplotlib.widgets import Button
+
+# The map keeps 1:1 scale by moving its x limits (expected, not an error).
+logging.getLogger("matplotlib.axes._base").setLevel(logging.ERROR)
 
 HERE = Path(__file__).resolve().parent
 ZUMO_C = HERE.parent / "ZumoCAN.c"          # the waypoints are read from here
@@ -113,11 +132,21 @@ PICO_LOST_S = 5.0            # no heartbeat for this long -> Pico shown as lost
 
 # Codes in the Zumo telemetry (ZumoCAN.c zumo_mode_t / route_t)
 MODE_NAMES = ["WAITING FOR START", "ROTATE", "DRIVE (pure pursuit)", "STOPPED at waypoint",
-              "MARKER LOST (stopped)", "NO CAN DATA (stopped)", "PARKING at the barn", "DONE"]
-ROUTE_NAMES = {0: "FULL", 1: "BARN", 2: "WP1"}
+              "MARKER LOST (stopped)", "NO CAN DATA (stopped)", "PARKING at the barn", "DONE",
+              "STRIP MEASURING"]
+ROUTE_NAMES = {0: "FULL", 1: "BARN", 2: "WP1", 3: "STRIP"}
+ROUTE_STRIP = 3
+STRIP_PHASES = {0: "idle", 1: "reading reference", 2: "measuring",
+                3: "edge found, confirming", 4: "done", 5: "turning at the corner"}
+STRIP_LIVE_STALE_S = 3.0     # no progress for this long while measuring -> shown
+STRIP_N_SIDES = 4            # the strip is a square (ZumoCAN.c STRIP_SIDES)
+# Defaults sent with MEASURE STRIP (0 = use the Zumo's own STRIP_* defaults)
+STRIP_MAX_MM = 1400          # per side
+STRIP_TIMEOUT_S = 60         # whole square
+STRIP_SPEED = 0
 ROUTE_TEXT = {"FULL": "full route", "BARN": "straight to the barn (tone A)",
               "WP1": "straight to waypoint 1 (tone B)"}
-TONE_TEXT = {1: "Tone A (1000 Hz) heard -> barn", 2: "Tone B (1600 Hz) heard -> waypoint 1"}
+TONE_TEXT = {1: "Tone A heard (hold 3 s -> barn)", 2: "Tone B heard (hold 3 s -> wp 1)"}
 
 # ---------------------------------------------------------------------------
 # Log line patterns (they match the printf()s in ZumoCAN.c)
@@ -136,6 +165,11 @@ RE_WAIT = re.compile(rf"WAIT x={N} y={N} heading={N}")
 RE_PARK = re.compile(rf"PARK +\d+: x={N} y={N} hdg={N}")
 RE_ALL = re.compile(r"ALL \d+ WAYPOINTS REACHED")
 RE_TIMESTAMP = re.compile(r"^(\d+\.\d+)\t(.*)$")   # lines of our own saved logs
+RE_STRIP_START = re.compile(r"STRIP #(\d+) START")
+RE_STRIP_D = re.compile(rf"STRIP d= *{N} mm")
+RE_STRIP_RESULT = re.compile(rf"STRIP RESULT seq=(\d+) status=(\w+) distance={N} mm "
+                             r"time=(\d+) ms mask=0x([0-9A-Fa-f]+)")
+STRIP_STATUS_CODE = {v: k for k, v in STRIP_STATUS.items()}
 
 
 def load_waypoints(c_file: Path):
@@ -172,6 +206,18 @@ class Run:
         self.tm_run = None               # run number in the Wi-Fi telemetry
         self.tm_running = False
         self.last_ack = None             # (time, msg) of the last command ACK
+        self.events = deque(maxlen=12)   # (time, text), kept across runs
+        self.tones_on = None             # tones armed by button A / START (None = unknown)
+        self.pico_zumo = None            # Pico heartbeat counter of Zumo CAN frames
+        self.zumo_can_t = None           # last time that counter went up (Zumo alive on CAN)
+        self.tm_route_now = None         # route / running of the newest telemetry, even when
+        self.tm_running_now = False      # the USB log is the main source
+        # Strip measurement in progress (kept across route runs):
+        #   {"t", "seq", "phase", "distance_mm", "elapsed_ms", "mask"} or None
+        self.strip_live = None
+        self.strip_sent_t = None         # time MEASURE STRIP was clicked
+        self.strip_sides = {}            # seq -> {side number: length mm}
+        self.strip_csv = None            # csv.writer for logs/strips_<date>.csv (live only)
         self.reset()
 
     def reset(self):
@@ -192,7 +238,6 @@ class Run:
         self.L = None
         self.offpath = False
         self.mode = "WAITING FOR START"
-        self.events = deque(maxlen=7)
 
     def start(self, t, how):
         self.reset()
@@ -217,11 +262,16 @@ class Run:
             return
         if line.startswith(CMD_PREFIX):
             self.event(t, f"Sent {line[len(CMD_PREFIX):]}")
+            if line[len(CMD_PREFIX):].startswith("STRIP"):
+                self.strip_sent_t = t
             return
         if not line.startswith("["):
             self.last_serial_t = t        # the USB cable is delivering the full log
         if line.strip() == "Started":
             self.start(t, "")
+            return
+        if line.startswith("STRIP"):      # strip measurement lines (USB serial)
+            self.strip_line(t, line)
             return
 
         m = RE_POS.search(line)
@@ -290,6 +340,13 @@ class Run:
             self.event(t, "No CAN position -> stop")
         elif "STALL" in line:
             self.event(t, "Drive stall -> rotate")
+        # Tones on/off (USB log; the Wi-Fi telemetry carries it in flags bit 3)
+        if line.startswith(("Button A", "START received", "Waiting: tones ON")):
+            self.tones_on = True
+        elif "Tones OFF" in line or "Tones are OFF" in line or "STOP received" in line:
+            self.tones_on = False
+        elif "IGNORED, tones are off" in line:
+            self.event(t, "Tone ignored: press A / START first")
 
     def position(self, t, x, y, hdg):
         self.pose = (x, y, hdg)
@@ -327,7 +384,8 @@ class Run:
             return
         kind, dev = msg.get("type"), msg.get("dev")
         ours = dev == self.device or (dev is None and kind == "strip")
-        if not ours or kind not in ("strip", "heartbeat", "zumo", "tone", "ack"):
+        if not ours or kind not in ("strip", "strip_live", "strip_side", "heartbeat", "zumo",
+                                    "tone", "ack"):
             self.wifi_ignored += 1
             return
         self.wifi_frames += 1
@@ -336,11 +394,25 @@ class Run:
                 # Pico 2 W alive message (every second): shown in the WI-FI panel,
                 # not as an event (it would flood the event list).
                 self.pico = (t, msg)
+                z = msg.get("zumo")
+                if isinstance(z, int):
+                    if self.pico_zumo is not None and z != self.pico_zumo:
+                        self.zumo_can_t = t          # the Pico still hears the Zumo on CAN
+                    self.pico_zumo = z
             elif kind == "zumo":
                 self.zumo_telemetry(t, msg)
+            elif kind == "strip_live":
+                self.set_strip_live(t, int(msg["seq"]) & 0xFF, int(msg["phase"]),
+                                    int(msg["distance_01mm"]) / 10.0,
+                                    int(msg["elapsed_ms"]), int(msg["mask"]) & 0x1F,
+                                    int(msg.get("side", 1)))
+            elif kind == "strip_side":
+                self.add_side(t, int(msg["seq"]) & 0xFF, int(msg["side"]),
+                              int(msg["distance_01mm"]) / 10.0)
             elif kind == "tone":
                 if int(msg["tone"]) in TONE_TEXT:
-                    self.event(t, TONE_TEXT[int(msg["tone"])])
+                    self.event(t, TONE_TEXT[int(msg["tone"])] +
+                               (" OFF" if self.tones_on is False else ""))
             elif kind == "ack":
                 self.last_ack = (t, msg)
                 self.event(t, f"{str(msg['cmd']).upper()} -> Zumo: " +
@@ -357,22 +429,89 @@ class Run:
                 "distance_mm": int(msg["distance_01mm"]) / 10.0,
                 "duration_ms": int(msg["duration_ms"]),
                 "exit_mask": int(msg["exit_mask"]) & 0x1F,
+                "n_sides": int(msg.get("sides", 0)),
             }
         except (KeyError, TypeError, ValueError):
             self.event(t, "Wi-Fi: strip message with missing fields")
             return
+        self.add_strip(t, s)
+
+    # --- strip measurement ------------------------------------------------------
+    def add_strip(self, t, s):
+        """A strip result (from Wi-Fi or from the USB log). The Zumo sends each one
+        3 times and both sources may deliver it: same seq within STRIP_DUP_S = repeat."""
         if any(o["seq"] == s["seq"] and t - o["t"] < STRIP_DUP_S for o in self.strips):
-            return                                     # repeat of the same measurement
+            return
+        side_map = self.strip_sides.get(s["seq"], {})
+        s["sides"] = [side_map[k] for k in sorted(side_map)]   # side lengths [mm]
         self.strips.append(s)
         status = STRIP_STATUS.get(s["status"], f"?{s['status']}")
-        self.event(t, f"Strip #{s['seq']} {status}" +
-                   (f" {s['distance_mm']:.1f} mm" if s["status"] == 0 else ""))
+        n = len(s["sides"]) or s.get("n_sides", 0)
+        self.event(t, f"Strip #{s['seq']} {status} {s['distance_mm']:.1f}mm"
+                      + (f" {n} sides" if n else ""))
+        self.strip_live = {"t": t, "seq": s["seq"], "phase": 4, "distance_mm": s["distance_mm"],
+                           "elapsed_ms": s["duration_ms"], "mask": s["exit_mask"],
+                           "status": s["status"], "side": n}
+        if self.strip_csv:
+            self.strip_csv(s)
+
+    def add_side(self, t, seq, side, dist_mm):
+        """One side of the square finished (Wi-Fi strip_side or USB "STRIP SIDE")."""
+        sides = self.strip_sides.setdefault(seq, {})
+        if side in sides:
+            return                                     # repeat
+        sides[side] = dist_mm
+        self.event(t, f"Strip #{seq} side {side}: {dist_mm:.1f} mm")
+
+    def set_strip_live(self, t, seq, phase, dist_mm, elapsed_ms, mask, side=1):
+        old = self.strip_live
+        if phase == 4 and old and old["seq"] == seq and "status" in old:
+            return                                     # the result is already shown
+        self.strip_live = {"t": t, "seq": seq, "phase": phase, "distance_mm": dist_mm,
+                           "elapsed_ms": elapsed_ms, "mask": mask, "side": side}
+        if phase in (1, 2) and (old is None or old["seq"] != seq):
+            self.event(t, f"Strip #{seq} started")
+
+    def strip_line(self, t, line):
+        """STRIP ... lines of the Zumo's USB log (ZumoCAN.c strip_run())."""
+        old = self.strip_live or {}
+        if (m := RE_STRIP_RESULT.search(line)):
+            seq = int(m.group(1)) & 0xFF
+            for k, mm in re.findall(r" L(\d)=(\d+\.\d+)", line):   # side lengths
+                self.add_side(t, seq, int(k), float(mm))
+            ns = re.search(r"sides=(\d+)", line)
+            self.add_strip(t, {
+                "t": t, "seq": seq,
+                "status": STRIP_STATUS_CODE.get(m.group(2), 3),
+                "distance_mm": float(m.group(3)), "duration_ms": int(m.group(4)),
+                "exit_mask": int(m.group(5), 16) & 0x1F,
+                "n_sides": int(ns.group(1)) if ns else 0})
+        elif (m := RE_STRIP_START.search(line)):
+            self.set_strip_live(t, int(m.group(1)) & 0xFF, 1, 0.0, 0, 0)
+        elif (m := re.match(r"STRIP SIDE (\d+): (\d+\.\d+) mm", line)) and old:
+            self.add_side(t, old["seq"], int(m.group(1)), float(m.group(2)))
+        elif (m := re.match(r"STRIP REF side (\d+)", line)) and old:
+            self.strip_live = {**old, "t": t, "phase": 1, "side": int(m.group(1)),
+                               "distance_mm": 0.0}
+        elif line.startswith("STRIP corner") and old.get("phase") in (1, 2, 3):
+            self.strip_live = {**old, "t": t, "phase": 5}
+        elif (m := RE_STRIP_D.search(line)) and old.get("phase") in (1, 2):
+            self.strip_live = {**old, "t": t, "phase": 2, "distance_mm": float(m.group(1))}
+        elif line.startswith("STRIP edge?") and old.get("phase") in (1, 2):
+            self.strip_live = {**old, "t": t, "phase": 3}
+        elif line.startswith("STRIP aborted"):
+            self.event(t, f"Strip aborted: {line.split(':', 1)[1].strip()}"[:60])
+            if line.rstrip().endswith("STOP"):
+                self.tones_on = False                  # STOP also turns the tones off
 
     def zumo_telemetry(self, t, m):
         """Zumo state forwarded by the Pico (CAN 0x203 + 0x204, see the contract).
         Used only when the USB cable is not delivering the full log."""
         self.wifi_zumo += 1
         self.last_tm_t = t
+        self.tones_on = bool(int(m["flags"]) & 8)     # tones armed (button A / START)
+        self.tm_route_now = int(m["route"])
+        self.tm_running_now = bool(int(m["flags"]) & 1)
         if t - self.last_serial_t < SERIAL_FRESH_S:
             return
         flags = int(m["flags"])
@@ -380,6 +519,14 @@ class Run:
         run_id = flags >> 4
         run_s = int(m["run_ds"]) / 10.0
         x, y, hdg = int(m["x_mm"]) / 1000.0, int(m["y_mm"]) / 1000.0, int(m["hdg10"]) / 10.0
+        if int(m["route"]) == ROUTE_STRIP:
+            # Strip measurement: not a route run (the strip panel shows it).
+            self.tm_run, self.tm_running = run_id, bool(running)
+            mode = int(m["mode"])
+            self.mode = MODE_NAMES[mode] if 0 <= mode < len(MODE_NAMES) else f"mode {mode}"
+            if pos_ok:
+                self.pose = (x, y, hdg)
+            return
         route = ROUTE_NAMES.get(int(m["route"]), "FULL")
 
         if running and (run_id != self.tm_run or not self.tm_running):
@@ -418,7 +565,7 @@ class Run:
             self.cmd.append((t, v))
 
     def event(self, t, text):
-        self.events.append((self.rel(t), text))
+        self.events.append((t, text))
 
     def rel(self, t):
         return 0.0 if self.started_t is None else t - self.started_t
@@ -519,9 +666,10 @@ class PicoLink:
             status(self.out, "pico", f"cannot send to {self.ip}: {e}")
             return False
 
-    def command(self, name):
-        """START / STOP button: 3 copies with the same id (UDP can lose one; the Pico
-        and the Zumo act on it once)."""
+    def command(self, name, **settings):
+        """START / STOP / STRIP button: 3 copies with the same id (UDP can lose one;
+        the Pico and the Zumo act on it once). `settings` go into the JSON as they
+        are (e.g. max_mm, timeout_s, speed for "strip")."""
         if not self.ip:
             status(self.out, "pico", f"{name.upper()} not sent: Pico not found yet "
                                      "(no heartbeat: same Wi-Fi? firewall?)")
@@ -529,9 +677,11 @@ class PicoLink:
         with self.lock:
             self.cmd_id = self.cmd_id % 255 + 1
             cid = self.cmd_id
-        ok = all(self._send({"cmd": name, "id": cid}) for _ in range(3))
+        ok = all(self._send({"cmd": name, "id": cid, **settings}) for _ in range(3))
         t = time.monotonic()
-        line = f"{CMD_PREFIX}{name.upper()} (id {cid}) to {self.ip}" + ("" if ok else " FAILED")
+        extra = " ".join(f"{k}={v}" for k, v in settings.items())
+        line = (f"{CMD_PREFIX}{name.upper()} (id {cid}{', ' + extra if extra else ''}) "
+                f"to {self.ip}" + ("" if ok else " FAILED"))
         self.log.write(t, line)
         self.out.put((t, line))
 
@@ -603,10 +753,28 @@ def replay_reader(path, rate, out: queue.Queue, stop: threading.Event):
 # The window
 # ---------------------------------------------------------------------------
 class Dashboard:
+    """The window. Layout (figure coordinates):
+        top bar     title + status chips (PICO, ZUMO, TONES, MODE)
+        left        field map
+        right       speed plot / RUN + EVENTS panels / STRIP panel
+        bottom bar  START, STOP, MEASURE STRIP + a hint that says what to do now
+    Every text panel clips its text, so a long line can never cover another panel."""
+
+    # semantic colours (chips, state lines)
+    C_OK, C_WARN, C_BAD, C_IDLE, C_INFO, C_STRIP = \
+        "#2e7d32", "#b26a00", "#c62828", "#37474f", "#1565c0", "#6a1b9a"
+    PANEL_BG, PANEL_EDGE, TEXT_DIM = "#101519", "#2c3740", "#8fa0aa"
+    ZUMO_FRESH_S = 2.5            # telemetry / USB line newer than this = Zumo online
+    HINT_S = 6.0                  # a click warning stays this long
+
     def __init__(self, run: Run, lines: queue.Queue, live: bool, title: str, csv_path=None,
-                 link: PicoLink = None):
+                 link: PicoLink = None, strip_settings=None):
         self.run, self.lines, self.live, self.link = run, lines, live, link
+        # MEASURE STRIP settings: only the non-zero ones are sent (0 = Zumo default)
+        self.strip_settings = {k: v for k, v in (strip_settings or {}).items() if v}
         self.now = 0.0
+        self.hint = None              # (time, text, colour) of a click warning
+        self.t_first = None           # time of the first message (event clock zero)
         self.csv = None
         if csv_path:
             self.csv_file = open(csv_path, "w", newline="", encoding="utf-8")
@@ -616,84 +784,132 @@ class Dashboard:
         self.status = {}              # source -> latest status text
 
         plt.style.use("dark_background")
-        self.fig = plt.figure(figsize=(14, 9))
+        plt.rcParams.update({"font.size": 9, "axes.titlesize": 10.5, "axes.titleweight": "bold",
+                             "axes.edgecolor": self.PANEL_EDGE, "axes.labelcolor": "#c8d3d9"})
+        self.fig = plt.figure(figsize=(15, 9.5))
         self.fig.canvas.manager.set_window_title(title)
-        # top=0.90 leaves room for the suptitle above the map title; the strip
-        # panel is taller so its rows + the status lines fit without overlapping.
-        gs = self.fig.add_gridspec(3, 2, width_ratios=[1.25, 1], height_ratios=[1, 1.1, 0.95],
-                                   left=0.05, right=0.97, top=0.90,
-                                   bottom=0.11 if link else 0.05,   # room for the buttons
-                                   wspace=0.18, hspace=0.3)
-        self.ax_map = self.fig.add_subplot(gs[:, 0])
-        self.ax_spd = self.fig.add_subplot(gs[0, 1])
-        self.ax_info = self.fig.add_subplot(gs[1, 1])
-        self.ax_strip = self.fig.add_subplot(gs[2, 1])
-        self.ax_strip.axis("off")
-        self.strip_text = self.ax_strip.text(0.0, 1.0, "", va="top", ha="left",
-                                             family="monospace", fontsize=9.5,
-                                             transform=self.ax_strip.transAxes)
-        self.fig.suptitle("Zumo waypoint following", fontsize=15, fontweight="bold", y=0.97)
+        bottom = 0.10 if link else 0.04
+
+        outer = self.fig.add_gridspec(1, 2, width_ratios=[1.0, 1.0], left=0.05, right=0.985,
+                                      top=0.875, bottom=bottom, wspace=0.10)
+        self.ax_map = self.fig.add_subplot(outer[0, 0])
+        right = outer[0, 1].subgridspec(3, 2, height_ratios=[1.0, 1.05, 0.85],
+                                        hspace=0.32, wspace=0.06)
+        self.ax_spd = self.fig.add_subplot(right[0, :])
+        self.ax_info = self._panel(right[1, 0], "RUN")
+        self.ax_events = self._panel(right[1, 1], "EVENTS")
+        self.ax_strip = self._panel(right[2, :], "STRIP MEASUREMENT")
+
+        self.info = self._text(self.ax_info, 0.03, 0.97)
+        self.events_text = self._text(self.ax_events, 0.03, 0.97)
+        self.strip_state = self._text(self.ax_strip, 0.015, 0.95, size=10.5, weight="bold")
+        self.strip_text = self._text(self.ax_strip, 0.015, 0.76)
+
+        self._build_header()
         self._build_map()
         self._build_speed()
-        self.ax_info.axis("off")
-        # Two columns: run figures + events on the left, waypoint splits on the right.
-        self.info = self.ax_info.text(0.0, 1.0, "", va="top", ha="left",
-                                      family="monospace", fontsize=10,
-                                      transform=self.ax_info.transAxes)
-        self.info_right = self.ax_info.text(0.70, 1.0, "", va="top", ha="left",
-                                            family="monospace", fontsize=10,
-                                            transform=self.ax_info.transAxes)
         self.fig.canvas.mpl_connect("key_press_event", self._key)
         if link:
             self._build_buttons()
+        self.status_line = self.fig.text(0.985, 0.008, "", ha="right", va="bottom",
+                                         fontsize=7.5, color=self.TEXT_DIM, family="monospace")
 
     # --- static parts ---------------------------------------------------------
+    def _panel(self, spec, title):
+        ax = self.fig.add_subplot(spec)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_facecolor(self.PANEL_BG)
+        for s in ax.spines.values():
+            s.set_color(self.PANEL_EDGE)
+        ax.set_title(title, loc="left", fontsize=9.5, color="#c8d3d9", pad=4)
+        return ax
+
+    def _text(self, ax, x, y, size=9, weight="normal"):
+        return ax.text(x, y, "", va="top", ha="left", family="monospace", fontsize=size,
+                       fontweight=weight, transform=ax.transAxes, clip_on=True,
+                       color="#e6edf0", linespacing=1.35)
+
+    def _build_header(self):
+        self.fig.text(0.035, 0.952, "Zumo field robot", fontsize=16, fontweight="bold",
+                      va="center")
+        self.fig.text(0.035, 0.922, "waypoint following  ·  tones  ·  strip measurement",
+                      fontsize=9, color=self.TEXT_DIM, va="center")
+        # Fixed slots so chips never overlap; the texts are cut to fit their slot.
+        self.chips = {}
+        for key, x in (("pico", 0.26), ("cam", 0.395), ("zumo", 0.525), ("tones", 0.66),
+                       ("mode", 0.735)):
+            self.chips[key] = self.fig.text(
+                x, 0.945, "", fontsize=9.5, fontweight="bold", va="center", color="white",
+                family="monospace",
+                bbox=dict(boxstyle="round,pad=0.45", fc=self.C_IDLE, ec="none"))
+
+    def _set_chip(self, key, text, colour, width):
+        chip = self.chips[key]
+        chip.set_text(text if len(text) <= width else text[:width - 1] + "…")
+        chip.get_bbox_patch().set_facecolor(colour)
+
     def _build_buttons(self):
-        """START / STOP: sent over Wi-Fi to the Pico, which passes them to the Zumo
-        on CAN (START = same as button A: the full route)."""
-        ax_start = self.fig.add_axes([0.05, 0.02, 0.10, 0.05])
-        ax_stop = self.fig.add_axes([0.16, 0.02, 0.10, 0.05])
-        self.btn_start = Button(ax_start, "START", color="#2e7d32", hovercolor="#43a047")
-        self.btn_stop = Button(ax_stop, "STOP", color="#c62828", hovercolor="#e53935")
-        for b in (self.btn_start, self.btn_stop):
+        """START / STOP / MEASURE STRIP go over Wi-Fi to the Pico, which passes them to
+        the Zumo on CAN. STOP cancels a route or a measurement."""
+        specs = (("START", "#2e7d32", "#43a047", 0.035, 0.075, lambda _e: self._send("start")),
+                 ("STOP", "#c62828", "#e53935", 0.117, 0.075, lambda _e: self._send("stop")),
+                 ("MEASURE STRIP", "#1565c0", "#1e88e5", 0.199, 0.115, self._on_strip))
+        self.buttons = []
+        for label, c, hc, x, w, cb in specs:
+            b = Button(self.fig.add_axes([x, 0.022, w, 0.052]), label, color=c, hovercolor=hc)
             b.label.set_color("white")
             b.label.set_fontweight("bold")
-            b.label.set_fontsize(12)
-        self.btn_start.on_clicked(lambda _e: self.link.command("start"))
-        self.btn_stop.on_clicked(lambda _e: self.link.command("stop"))
-        self.link_text = self.fig.text(0.28, 0.045, "", va="center", fontsize=10,
+            b.label.set_fontsize(11.5)
+            b.on_clicked(cb)
+            self.buttons.append(b)
+        self.hint_text = self.fig.text(0.325, 0.048, "", va="center", fontsize=10,
                                        family="monospace")
+
+    def _send(self, name):
+        self.hint = None
+        self.link.command(name)
+
+    def _on_strip(self, _e):
+        """MEASURE STRIP. The Zumo ignores it while a route runs, so say so instead."""
+        if self._route_running():
+            self.hint = (self.now, "A route is running: press STOP first, then MEASURE STRIP",
+                         self.C_WARN)
+            return
+        self.hint = None
+        self.link.command("strip", **self.strip_settings)
 
     def _build_map(self):
         ax, wps = self.ax_map, self.run.waypoints
         xs, ys = zip(*wps)
-        ax.set_title("Field  (camera coordinates, m)")
-        ax.set_aspect("equal")
-        ax.grid(alpha=0.2)
+        ax.set_title("Field  (camera coordinates, m)", loc="left")
+        ax.set_aspect("equal", adjustable="datalim")   # fill the column, keep 1:1
+        ax.grid(alpha=0.15)
         ax.set_xlabel("x [m]")
         ax.set_ylabel("y [m]")
-        self.route, = ax.plot(xs, ys, "--", color="0.55", lw=1.2, label="planned route")
+        ax.set_facecolor("#0b0f12")
+        self.route, = ax.plot(xs, ys, "--", color="0.5", lw=1.1, label="planned route")
         # The route the Zumo is driving now (from where it started, or from where a
         # tone redirected it): full route, straight to the barn, or to waypoint 1.
-        self.active, = ax.plot([], [], "-", color="#4dd0e1", lw=7, alpha=0.3, zorder=1,
+        self.active, = ax.plot([], [], "-", color="#4dd0e1", lw=7, alpha=0.25, zorder=1,
                                solid_capstyle="round", label="current route")
-        self.wp_dots = ax.scatter(xs, ys, s=140, c=["#444"] * len(wps),
-                                  edgecolors="white", linewidths=1.0, zorder=3)
+        self.wp_dots = ax.scatter(xs, ys, s=120, c=["#3a444b"] * len(wps),
+                                  edgecolors="#dfe7eb", linewidths=0.9, zorder=3)
         for i, (x, y) in enumerate(wps, start=1):
-            ax.annotate("barn" if i == len(wps) else str(i), (x, y),
-                        textcoords="offset points", xytext=(9, 7), fontsize=9)
+            ax.annotate("barn" if i == len(wps) else str(i), (x, y), color="#c8d3d9",
+                        textcoords="offset points", xytext=(8, 6), fontsize=8.5)
         self.trail = LineCollection([], cmap="plasma", linewidths=3, zorder=2)
         self.trail.set_clim(0, 0.3)
         ax.add_collection(self.trail)
-        cb = self.fig.colorbar(self.trail, ax=ax, fraction=0.035, pad=0.02)
-        cb.set_label("driven path: speed [m/s]")
-        self.robot, = ax.plot([], [], "o", ms=13, color="#29b6f6", zorder=5, label="Zumo")
+        cb = self.fig.colorbar(self.trail, ax=ax, fraction=0.03, pad=0.015)
+        cb.set_label("driven path speed [m/s]")
+        self.robot, = ax.plot([], [], "o", ms=12, color="#29b6f6", zorder=5, label="Zumo")
         self.nose = ax.quiver([0], [0], [0], [0], color="#29b6f6", angles="xy",
                               scale_units="xy", scale=1, width=0.008, zorder=6)
-        self.look, = ax.plot([], [], "x", ms=10, mew=2, color="#ffca28", zorder=5,
+        self.look, = ax.plot([], [], "x", ms=9, mew=2, color="#ffca28", zorder=5,
                              label="lookahead L")
         self.look_line, = ax.plot([], [], "-", lw=0.8, color="#ffca28", zorder=4)
-        ax.legend(loc="lower left", fontsize=8)
+        ax.legend(loc="lower left", fontsize=7.5, framealpha=0.6)
         pad = 0.12
         self.bounds = [min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad]
         ax.set_xlim(self.bounds[0], self.bounds[1])
@@ -701,19 +917,64 @@ class Dashboard:
 
     def _build_speed(self):
         ax = self.ax_spd
-        ax.set_title("Speed")
+        ax.set_title("Speed", loc="left")
         ax.set_xlabel("run time [s]")
         ax.set_ylabel("measured [m/s]", color="#ef5350")
-        ax.grid(alpha=0.2)
-        self.meas_line, = ax.plot([], [], color="#ef5350", lw=1.8, label="measured (camera)")
+        ax.grid(alpha=0.15)
+        ax.set_facecolor("#0b0f12")
+        self.meas_line, = ax.plot([], [], color="#ef5350", lw=1.6, label="measured (camera)")
         ax.set_ylim(0, 0.35)
         self.ax_cmd = ax.twinx()
-        self.ax_cmd.set_ylabel("commanded motor speed", color="#66bb6a")
-        self.cmd_line, = self.ax_cmd.step([], [], where="post", color="#66bb6a", lw=1.2,
+        self.ax_cmd.set_ylabel("motor command", color="#66bb6a")
+        self.cmd_line, = self.ax_cmd.step([], [], where="post", color="#66bb6a", lw=1.1,
                                           alpha=0.8, label="commanded (RPP v)")
         self.ax_cmd.set_ylim(0, V_MAX_MOTOR * 1.15)
         self.wp_marks = []
-        ax.legend(handles=[self.meas_line, self.cmd_line], loc="upper left", fontsize=8)
+        ax.legend(handles=[self.meas_line, self.cmd_line], loc="upper left", fontsize=7.5,
+                  framealpha=0.6)
+
+    # --- state helpers ---------------------------------------------------------
+    def _zumo_state(self):
+        """(colour, text) of the ZUMO chip: is the robot itself still talking?"""
+        r, now = self.run, self.now
+        if now - r.last_serial_t < self.ZUMO_FRESH_S:
+            return self.C_OK, "ZUMO online (USB)"
+        if r.last_tm_t is not None and now - r.last_tm_t < self.ZUMO_FRESH_S:
+            return self.C_OK, "ZUMO online"
+        pico_alive = r.pico is not None and now - r.pico[0] < PICO_LOST_S
+        if pico_alive and r.zumo_can_t is not None and now - r.zumo_can_t < 3.0:
+            return self.C_WARN, "ZUMO on CAN, no data"
+        last = max([x for x in (r.last_tm_t, r.zumo_can_t) if x is not None]
+                   + ([r.last_serial_t] if r.last_serial_t > 0 else []), default=None)
+        if last is None:
+            return self.C_IDLE, "ZUMO not heard yet"
+        return self.C_BAD, f"ZUMO SILENT {now - last:.0f} s"
+
+    def _zumo_online(self):
+        return self._zumo_state()[0] == self.C_OK
+
+    def _route_running(self):
+        r = self.run
+        if r.last_tm_t is not None and self.now - r.last_tm_t < 3.0:
+            return r.tm_running_now and r.tm_route_now != ROUTE_STRIP
+        return r.started_t is not None and r.finished_t is None and self._zumo_online()
+
+    def _strip_running(self):
+        lv = self.run.strip_live
+        return lv is not None and lv["phase"] in (1, 2, 3) and \
+            (not self.live or self.now - lv["t"] < STRIP_LIVE_STALE_S)
+
+    def _mode_colour(self, mode):
+        m = mode.upper()
+        if "LOST" in m or "NO CAN" in m:
+            return self.C_BAD
+        if "STRIP" in m:
+            return self.C_STRIP
+        if "DONE" in m or "REACHED" in m or "PARKED" in m:
+            return self.C_OK
+        if "WAIT" in m or "STOP" in m:
+            return self.C_IDLE
+        return self.C_INFO
 
     # --- updates -------------------------------------------------------------
     def _key(self, ev):
@@ -729,6 +990,8 @@ class Dashboard:
             except queue.Empty:
                 return
             self.now = max(self.now, t)
+            if self.t_first is None:
+                self.t_first = t
             if line.startswith("[status:"):
                 source, _, text = line[8:].partition("] ")
                 self.status[source] = text
@@ -741,11 +1004,76 @@ class Dashboard:
                                    self.run.target, f"{v:.4f}", self.run.mode, self.run.route])
 
     def update(self, _frame=None):
+        # One bad message must not freeze the window: report it and keep drawing.
+        try:
+            self._update()
+        except Exception as e:                      # noqa: BLE001 (keep the GUI alive)
+            print(f"[dashboard] update error: {e!r}")
+        return ()
+
+    def _update(self):
         self._drain()
         if self.live:
             self.now = time.monotonic()
         r = self.run
+        self._update_header()
+        self._update_map()
+        t_end = r.elapsed(self.now)
+        self._update_speed(t_end)
+        self.info.set_text(self._info_text(t_end))
+        self.events_text.set_text(self._events_text())
+        state, colour = self._strip_state_line()
+        self.strip_state.set_text(state)
+        self.strip_state.set_color(colour)
+        self.strip_text.set_text(self._strip_table())
+        if self.link:
+            text, colour = self._hint()
+            self.hint_text.set_text(text)
+            self.hint_text.set_color(colour)
+        self.status_line.set_text("   ".join(f"[{k}] {v}" for k, v in self.status.items())[-170:])
 
+    def _update_header(self):
+        r = self.run
+        if r.pico is None:
+            self._set_chip("pico", "PICO searching", self.C_IDLE, 22)
+        else:
+            age = self.now - r.pico[0]
+            hb = r.pico[1]
+            if self.live and age > PICO_LOST_S:
+                self._set_chip("pico", f"PICO LOST {age:.0f} s", self.C_BAD, 22)
+            elif not hb.get("can_ok"):
+                self._set_chip("pico", "PICO  CAN NOT OK", self.C_BAD, 22)
+            elif hb.get("eflg", 0) & 0x20:
+                self._set_chip("pico", "PICO CAN BUS-OFF", self.C_BAD, 22)
+            elif hb.get("ovr", 0) > 0:          # frames lost: read too late (code)
+                self._set_chip("pico", f"PICO CAN overflow {hb['ovr']}", self.C_BAD, 22)
+            elif hb.get("tec", 0) or hb.get("rec", 0):   # garbled bits: wiring / module
+                self._set_chip("pico", f"PICO CAN err T{hb['tec']} R{hb['rec']}",
+                               self.C_WARN, 22)
+            else:
+                self._set_chip("pico", f"PICO {hb.get('rssi', '?')} dBm  CAN ok",
+                               self.C_OK, 22)
+        # Camera feed as the Pico sees it (heartbeat): packets/s and longest gap.
+        # A long gap HERE = camera / Wi-Fi problem, not CAN or the Zumo.
+        hb = r.pico[1] if r.pico else {}
+        if "cam" not in hb:
+            self._set_chip("cam", "CAM ?", self.C_IDLE, 18)
+        else:
+            gap, pkts, seen = hb.get("cam_gap", 0), hb.get("cam", 0), hb.get("cam_seen", 0)
+            colour = (self.C_BAD if pkts == 0 or gap > 500 else
+                      self.C_WARN if gap > 250 or seen < pkts else self.C_OK)
+            self._set_chip("cam", f"CAM {pkts}/s gap {gap}ms", colour, 18)
+        colour, text = self._zumo_state()
+        self._set_chip("zumo", text, colour, 22)
+        tones = {True: ("TONES ON", self.C_OK), False: ("TONES OFF", self.C_IDLE),
+                 None: ("TONES ?", self.C_IDLE)}[r.tones_on]
+        self._set_chip("tones", *tones, 12)
+        stale = colour == self.C_BAD
+        mode = r.mode + (" (last known)" if stale else "")
+        self._set_chip("mode", mode, self.C_IDLE if stale else self._mode_colour(r.mode), 30)
+
+    def _update_map(self):
+        r = self.run
         # waypoint colours: green = reached, amber = current target
         running = r.started_t is not None and r.finished_t is None
         colours = []
@@ -755,7 +1083,7 @@ class Dashboard:
             elif running and i == r.target:
                 colours.append("#ffb300")
             else:
-                colours.append("#444")
+                colours.append("#3a444b")
         self.wp_dots.set_facecolors(colours)
 
         # current route: start -> waypoints still to drive
@@ -770,9 +1098,6 @@ class Dashboard:
         else:
             self.active.set_data([], [])
 
-        if self.link:
-            self.link_text.set_text(self._link_text())
-
         if len(r.trail) > 1:
             pts = np.array([(x, y) for _, x, y, _ in r.trail])
             segs = np.stack([pts[:-1], pts[1:]], axis=1)
@@ -785,6 +1110,8 @@ class Dashboard:
         if r.pose:
             x, y, h = r.pose
             self.robot.set_data([x], [y])
+            # grey robot = position is old (Zumo silent)
+            self.robot.set_color("#29b6f6" if self._zumo_state()[0] != self.C_BAD else "#607d8b")
             a = math.radians(h)
             self.nose.set_offsets([[x, y]])
             self.nose.set_UVC([0.07 * math.cos(a)], [0.07 * math.sin(a)])
@@ -796,8 +1123,8 @@ class Dashboard:
             self.look.set_data([], [])
             self.look_line.set_data([], [])
 
-        # speed plot
-        t_end = r.elapsed(self.now)
+    def _update_speed(self, t_end):
+        r = self.run
         if r.speed:
             self.meas_line.set_data([r.rel(t) for t, _ in r.speed], [v for _, v in r.speed])
             self.ax_spd.set_ylim(0, max(0.35, r.top_speed * 1.2))
@@ -815,57 +1142,133 @@ class Dashboard:
                          for t in r.reached.values()]
         self.ax_spd.set_xlim(max(0.0, t_end - HISTORY_S), max(10.0, t_end + 1.0))
 
-        left, right = self._info_text(t_end)
-        self.info.set_text(left)
-        self.info_right.set_text(right)
-        self.strip_text.set_text(self._strip_text())
-        return ()
-
-    def _link_text(self):
-        """Next to the buttons: can a click reach the Zumo?"""
-        r, link = self.run, self.link
-        if not link.ip:
-            return "Pico 2 W: not found yet - waiting for its heartbeat (same Wi-Fi? firewall?)"
-        if r.pico is None:
-            return f"Pico 2 W {link.ip} (given with --pico-ip, no heartbeat yet)"
-        age = self.now - r.pico[0]
-        if age > PICO_LOST_S:
-            return f"Pico 2 W {link.ip}: LOST (no heartbeat for {age:.0f} s)"
-        if r.last_tm_t is not None and self.now - r.last_tm_t < PICO_LOST_S:
-            zumo = "Zumo telemetry ok"
-        else:
-            zumo = "no Zumo telemetry (Zumo off, or CAN Zumo<->Pico down)"
-        return f"Pico 2 W {link.ip}: connected   {zumo}"
-
-    def _strip_text(self):
+    def _hint(self):
+        """(text, colour) next to the buttons: what to do now."""
         r = self.run
-        lines = [f"WI-FI   ours: {r.wifi_frames}   other devices: {r.wifi_ignored}"]
-        # Pico 2 W heartbeat: proves the Wi-Fi link even before any measurement.
-        if r.pico is None:
-            lines.append("PICO  no heartbeat yet")
-        else:
-            t_hb, hb = r.pico
-            age = f"  ({self.now - t_hb:.0f} s ago)" if self.live else ""
-            lines.append(f"PICO  {hb.get('ip', '?')}  RSSI {hb.get('rssi', '?')} dBm  "
-                         f"CAN {'ok' if hb.get('can_ok') else 'NOT OK'}  "
-                         f"Zumo msgs {hb.get('zumo', '?')}{age}")
-        lines.append("STRIP MEASUREMENTS")
-        lines.append(" seq  status     distance    time     sensors 1-5")
-        if not r.strips:
-            lines.append("  (none received yet)")
-        for s in list(r.strips)[-6:][::-1]:              # newest first
-            ok = s["status"] == 0
-            dist = f"{s['distance_mm']:7.1f} mm" if ok else "      -   "
-            dur = f"{s['duration_ms']:5d} ms" if ok else "     - "
-            leds = " ".join("●" if s["exit_mask"] >> i & 1 else "○" for i in range(5))
-            lines.append(f" {s['seq']:3d}  {STRIP_STATUS.get(s['status'], '?'):9s}  "
-                         f"{dist}  {dur}   {leds}")
-        # Connection status (serial / Wi-Fi), wrapped so long lines stay inside the panel.
-        if self.status:
-            lines.append("")
-            for src, text in self.status.items():
-                lines += textwrap.wrap(f"[{src}] {text}", width=64, subsequent_indent="        ")
+        if self.hint and self.now - self.hint[0] < self.HINT_S:
+            return self.hint[1], self.hint[2]
+        if self.link and not self.link.ip:
+            return "Waiting for the Pico heartbeat (PC on the same Wi-Fi? firewall?)", self.C_WARN
+        colour, _ = self._zumo_state()
+        if colour == self.C_BAD:
+            return ("Zumo not talking: check its power switch and the CAN wires, "
+                    "then reset it"), "#ef9a9a"
+        if colour == self.C_WARN:
+            return "Pico hears the Zumo on CAN but gets no telemetry", "#ffcc80"
+        if self._strip_running():
+            return "Measuring the strip...  STOP cancels", "#ce93d8"
+        if self._route_running():
+            return "Route running  ·  STOP stops it  ·  tones work after 3 s", "#90caf9"
+        return ("Ready  ·  START = route  ·  MEASURE STRIP = measure the strip "
+                "under the robot"), "#a5d6a7"
+
+    def _info_text(self, t_run):
+        r = self.run
+        n_wp = len(r.waypoints)
+        avg = r.distance / t_run if t_run > 0 else 0.0
+        mins, secs = divmod(t_run, 60)
+        nxt = "-" if r.started_t is None or r.finished_t or not r.target else \
+              ("barn" if r.target == n_wp else str(r.target))
+        lines = [
+            f"RUN TIME  {int(mins):02d}:{secs:05.2f}",
+            f"ROUTE     {ROUTE_TEXT.get(r.route, r.route)}",
+            f"WAYPOINTS {len(r.reached)}/{n_wp}   next: {nxt}",
+            f"SPEED     {r.v_now:5.3f} m/s",
+            f"          top {r.top_speed:5.3f}  avg {avg:5.3f}",
+            f"COMMAND   {r.cmd[-1][1]:.0f}" if r.cmd else "COMMAND   -",
+            f"DISTANCE  {r.distance:5.2f} m",
+        ]
+        if r.pose:
+            lines.append(f"POSE      x {r.pose[0]:+.3f}  y {r.pose[1]:+.3f}")
+            lines.append(f"          heading {r.pose[2]:+6.1f} deg")
+        if r.offpath:
+            lines.append("          OFF PATH")
+        return "\n".join(line[:40] for line in lines)
+
+    def _events_text(self):
+        r = self.run
+        lines = [f"{self._clock(t)} {e}"[:41] for t, e in list(r.events)[-7:]] or ["(nothing yet)"]
+        if r.reached:
+            lines += ["", "SPLITS  wp   time    leg"]
+            prev, rows = r.started_t, []
+            for n in sorted(r.reached):
+                t = r.reached[n]
+                rows.append(f"        {n:>2} {r.rel(t):6.1f}s {t - prev:5.1f}s")
+                prev = t
+            lines += rows[-4:]
         return "\n".join(lines)
+
+    def _clock(self, t):
+        """Session clock mm:ss for the event list (same time base for every source)."""
+        if self.t_first is None:
+            self.t_first = t
+        m, s = divmod(max(0.0, t - self.t_first), 60)
+        return f"{int(m):02d}:{s:04.1f}"
+
+    def _strip_state_line(self):
+        """(text, colour) of the big line in the strip panel."""
+        text = self._strip_state()
+        lv = self.run.strip_live
+        if "no answer" in text or (lv and lv.get("status") == 3):
+            return text, "#ef9a9a"
+        if lv and lv["phase"] == 4 and lv.get("status") == 0:
+            return text, "#a5d6a7"
+        if lv and lv["phase"] == 4:
+            return text, "#ffcc80"
+        if self._strip_running():
+            return text, "#ce93d8"
+        return text, "#e6edf0"
+
+    def _strip_table(self):
+        r = self.run
+        lines = [" seq  status       total     time    side 1   side 2   side 3   side 4"]
+        # The measurement in progress: sides finished so far.
+        lv = r.strip_live
+        if lv and lv["phase"] != 4 and r.strip_sides.get(lv["seq"]):
+            done = r.strip_sides[lv["seq"]]
+            cells = "".join(f"{done[k]:8.1f} " if k in done else "     ... "
+                            for k in range(1, STRIP_N_SIDES + 1))
+            lines.append(f" {lv['seq']:3d}  measuring {sum(done.values()):8.1f}        -  {cells}")
+        if not r.strips and len(lines) == 1:
+            lines.append("  no results yet: the robot blinks 3x, measures each side of the")
+            lines.append("  square, turns 90 deg at each corner; lengths in mm appear here")
+        for s in list(r.strips)[-4:][::-1]:              # newest first
+            no_dist = s["status"] == 2                   # NO_STRIP: nothing measured
+            dist = "       -" if no_dist else f"{s['distance_mm']:8.1f}"
+            dur = "     -" if no_dist else f"{s['duration_ms'] / 1000:5.1f}s"
+            sides = s.get("sides") or []
+            cells = "".join(f"{sides[k]:8.1f} " if k < len(sides) else "       - "
+                            for k in range(STRIP_N_SIDES))
+            lines.append(f" {s['seq']:3d}  {STRIP_STATUS.get(s['status'], '?'):9s} "
+                         f"{dist}  {dur}  {cells}")
+        return "\n".join(lines)
+
+    def _strip_state(self):
+        """One line: what the strip measurement is doing right now."""
+        r, lv = self.run, self.run.strip_live
+        sent = r.strip_sent_t
+        if lv is None or (sent is not None and sent > lv["t"]):
+            if sent is not None and self.now - sent < 5.0:
+                return "STATE  command sent, waiting for the Zumo..."
+            if sent is not None:
+                return "STATE  no answer from the Zumo (CAN? busy? STOP + retry)"
+            return "STATE  waiting  (place the Zumo on the strip, press MEASURE STRIP)"
+        leds = "".join("●" if lv["mask"] >> i & 1 else "○" for i in range(5))
+        if lv["phase"] == 4:
+            if "status" in lv:
+                st = STRIP_STATUS.get(lv["status"], "?")
+                n = lv.get("side", 0)
+                return (f"STATE  #{lv['seq']} RESULT {st}  total {lv['distance_mm']:.1f} mm"
+                        + (f"  ({n} of {STRIP_N_SIDES} sides)" if n else ""))
+            return f"STATE  #{lv['seq']} done  {lv['distance_mm']:.1f} mm (result coming)"
+        stale = self.live and self.now - lv["t"] > STRIP_LIVE_STALE_S
+        side = f"side {lv.get('side', 1)}/{STRIP_N_SIDES}"
+        if lv["phase"] == 5:
+            return (f"STATE  #{lv['seq']} {side} done, turning at the corner"
+                    + (f"  (silent {self.now - lv['t']:.0f} s)" if stale else ""))
+        return (f"STATE  #{lv['seq']} {side} {STRIP_PHASES.get(lv['phase'], '?')}  "
+                f"{lv['distance_mm']:7.1f} mm  {leds}"
+                + (f"  (silent {self.now - lv['t']:.0f} s)" if stale else ""))
 
     def _keep_in_view(self, x, y):
         b, m = self.bounds, 0.1
@@ -877,45 +1280,6 @@ class Dashboard:
         if grow:
             self.ax_map.set_xlim(b[0], b[1])
             self.ax_map.set_ylim(b[2], b[3])
-
-    def _info_text(self, t_run):
-        r = self.run
-        n_wp = len(r.waypoints)
-        avg = r.distance / t_run if t_run > 0 else 0.0
-        mins, secs = divmod(t_run, 60)
-        # Left column: keep every line <= 42 characters so it never reaches the
-        # SPLITS column at x = 0.70 of the panel.
-        nxt = "-" if r.started_t is None or r.finished_t or not r.target else \
-              ("barn" if r.target == n_wp else str(r.target))
-        lines = [
-            f"RUN TIME {int(mins):02d}:{secs:05.2f}",
-            f"MODE     {r.mode}{' (OFF PATH)' if r.offpath else ''}"[:42],
-            f"ROUTE    {ROUTE_TEXT.get(r.route, r.route)}"[:42],
-            f"SPEED    {r.v_now:5.3f} m/s (top {r.top_speed:5.3f}, avg {avg:5.3f})",
-            f"COMMAND  {r.cmd[-1][1]:.0f} motor units" if r.cmd else "COMMAND  -",
-            f"DISTANCE {r.distance:5.2f} m",
-            f"WAYPTS   {len(r.reached)}/{n_wp}   next: {nxt}",
-        ]
-        if r.pose:
-            lines.append(f"POSE     x={r.pose[0]:+.3f} y={r.pose[1]:+.3f} hdg={r.pose[2]:+6.1f}")
-        if r.events:
-            lines.append("")
-            lines.append("EVENTS")
-            lines += [f" {t:6.2f}s  {e}"[:42] for t, e in list(r.events)[-5:]]
-
-        # Right column: split times of the last waypoints.
-        right = []
-        if r.reached:
-            right.append("SPLITS")
-            right.append(" wp   time    leg")
-            prev = r.started_t
-            rows = []
-            for n in sorted(r.reached):
-                t = r.reached[n]
-                rows.append(f" {n:>2} {r.rel(t):6.2f}s {t - prev:5.2f}s")
-                prev = t
-            right += rows[-8:]
-        return "\n".join(lines), "\n".join(right)
 
     def close(self):
         if self.csv:
@@ -935,6 +1299,15 @@ def main():
     ap.add_argument("--pico-ip", help="Pico 2 W IP for START/STOP (default: from its heartbeat)")
     ap.add_argument("--device", default=DEVICE,
                     help=f"our Pico's \"dev\" tag, zumo + marker id (default {DEVICE})")
+    ap.add_argument("--strip-max-mm", type=int, default=STRIP_MAX_MM,
+                    help=f"MEASURE STRIP: stop after this distance (default {STRIP_MAX_MM}, "
+                         "0 = Zumo default)")
+    ap.add_argument("--strip-timeout", type=int, default=STRIP_TIMEOUT_S,
+                    help=f"MEASURE STRIP: stop after this many s (default {STRIP_TIMEOUT_S}, "
+                         "0 = Zumo default)")
+    ap.add_argument("--strip-speed", type=int, default=STRIP_SPEED,
+                    help="MEASURE STRIP: speed in motor units, 800-3000 (default 0 = Zumo "
+                         "default STRIP_SPEED)")
     ap.add_argument("--list", action="store_true", help="list serial ports and exit")
     ap.add_argument("--zumo-c", default=str(ZUMO_C), help="ZumoCAN.c to read the waypoints from")
     args = ap.parse_args()
@@ -980,8 +1353,36 @@ def main():
         if not args.no_wifi:
             print(f"Wi-Fi senders must send to {local_ip()}:{args.udp_port} (UDP)")
 
-    dash = Dashboard(Run(load_waypoints(Path(args.zumo_c)), device=args.device), lines,
-                     live=not args.replay, title=title, csv_path=csv_path, link=link)
+    run = Run(load_waypoints(Path(args.zumo_c)), device=args.device)
+    strip_file = None
+    if not args.replay:
+        # Every strip result, one row each (also printed in the console).
+        strip_path = LOG_DIR / f"strips_{stamp}.csv"
+        strip_file = open(strip_path, "w", newline="", encoding="utf-8")
+        strip_writer = csv.writer(strip_file)
+        strip_writer.writerow(["time", "seq", "status", "total_mm", "duration_ms", "sides"]
+                              + [f"side{k}_mm" for k in range(1, STRIP_N_SIDES + 1)]
+                              + ["exit_sensors_last"])
+        print(f"Strip results go to {strip_path}")
+
+        def save_strip(s):
+            sensors = " ".join(str(i + 1) for i in range(5) if s["exit_mask"] >> i & 1)
+            status_txt = STRIP_STATUS.get(s["status"], str(s["status"]))
+            sides = s.get("sides") or []
+            cells = [f"{sides[k]:.1f}" if k < len(sides) else "" for k in range(STRIP_N_SIDES)]
+            strip_writer.writerow([f"{datetime.now():%H:%M:%S}", s["seq"], status_txt,
+                                   f"{s['distance_mm']:.1f}", s["duration_ms"],
+                                   len(sides) or s.get("n_sides", 0)] + cells + [sensors])
+            strip_file.flush()
+            print(f"STRIP #{s['seq']}: {status_txt} total {s['distance_mm']:.1f} mm in "
+                  f"{s['duration_ms']} ms  sides: "
+                  + (", ".join(f"{v:.1f}" for v in sides) or "-"))
+        run.strip_csv = save_strip
+
+    strip_settings = {"max_mm": args.strip_max_mm, "timeout_s": args.strip_timeout,
+                      "speed": args.strip_speed}
+    dash = Dashboard(run, lines, live=not args.replay, title=title, csv_path=csv_path,
+                     link=link, strip_settings=strip_settings)
     for th in threads:
         th.start()
     _anim = FuncAnimation(dash.fig, dash.update, interval=100, cache_frame_data=False)
@@ -992,6 +1393,8 @@ def main():
         dash.close()
         if log:
             log.close()
+        if strip_file:
+            strip_file.close()
 
 
 if __name__ == "__main__":

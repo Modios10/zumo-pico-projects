@@ -1,37 +1,11 @@
 /*
- * ZumoCAN.c - Zumo 2040 follows a list of waypoints with Regulated Pure Pursuit (RPP),
- *             using positions received over CAN.
+ * ZumoCAN.c - Zumo 2040: waypoint following with Regulated Pure Pursuit (positions
+ * from the camera via Pico 2 W -> CAN) and grey-strip distance measurement.
  *
- * A camera-based local positioning system tracks a marker on the Zumo. A Pico 2 W
- * (project wifi_LocalPositioning) receives those positions over Wi-Fi and sends them
- * on the CAN bus. This program reads them through the MCP2515 and drives the Zumo
- * along the path made by the waypoints.
- *
- * How Regulated Pure Pursuit works (one step per received position):
- *
- *   1. LOOKAHEAD POINT  Draw a circle of radius Ld around the robot. Where it crosses
- *                       the current path segment is the point L we "chase".
- *   2. PURE PURSUIT     Find the circular arc from the robot to L. Its curvature
- *                       kappa = 2 * y_local / dist^2 (y_local = how far L is to the
- *                       side of the robot) tells how hard to steer.
- *   3. REGULATION       (the "Regulated" part) reduce the speed:
- *                        - on tight curves (small radius 1/kappa)
- *                        - when getting close to a point where we must stop
- *                       and scale Ld with the speed (fast = look further ahead).
- *   4. WHEELS           Turn speed + curvature into left/right track speeds.
- *
- *   Sharp corners (> SHARP_CORNER_DEG, e.g. the 90 deg turns) are not cut: the Zumo
- *   stops on that waypoint, rotates in place toward the next segment and continues.
- *   After the last waypoint: park at the barn, yellow LED on, wait for the next start.
- *
- * What starts / changes a run (see "Tones, commands and telemetry"):
- *   button A or START on the PC dashboard -> the full route
- *   tone A (1000 Hz, heard by the Pico)   -> straight to the barn and park
- *   tone B (1600 Hz)                      -> straight to waypoint 1
- *   STOP on the dashboard                 -> stop and wait
- * Tones work at any time: while waiting, while driving or after finishing.
- * The Zumo sends its position, speed, waypoint and mode on CAN 5 times a second;
- * the Pico forwards them to the dashboard over Wi-Fi.
+ *   button A / dashboard START -> full route, then park at the barn
+ *   tone A / tone B (held 3 s) -> barn / waypoint 1 (only after a START)
+ *   MEASURE STRIP              -> strip measurement (encoders + IR sensors)
+ *   STOP                       -> stop, tones off
  */
 #include <stdio.h>                     // printf over USB serial
 #include <stdarg.h>                    // va_list for log_printf
@@ -39,27 +13,13 @@
 #include "pico/stdlib.h"               // Pico SDK basics: stdio, time, GPIO
 #include <pololu_zumo_2040_robot.h>    // Zumo motors, buttons, LEDs
 #include "mcp2515.h"                   // CAN controller driver
+#include "encoders.h"                  // wheel encoders (strip measurement)
 #include "FreeRTOS.h"                  // FreeRTOS kernel (config/FreeRTOSConfig.h)
 #include "task.h"                      // xTaskCreateAffinitySet, vTaskStartScheduler
 #include "queue.h"                     // mailbox + log queue between the tasks
 
-/* ===========================================================================
- * FreeRTOS layout (SMP, both RP2040 cores)
- *
- *   core 0  "can"   prio 3  the ONLY task that touches the MCP2515 (no SPI mutex
- *                           needed). Polls RX every 1 ms; position frames go to
- *                           pos_mailbox (1 slot, newest wins), tones and dashboard
- *                           commands go to cmd_queue. Every TELEM_PERIOD_MS it
- *                           sends the telemetry (telem_mailbox) to the Pico.
- *   core 0  "ctrl"  prio 2  START (button A / dashboard / tone), route, Regulated
- *                           Pure Pursuit, motors. Blocks on pos_mailbox: one
- *                           control step per position.
- *   core 1  "log"   prio 1  prints the lines the other tasks queue. USB printf
- *                           can block, so it is kept off the control core.
- *
- * CAN + control share core 0 (and later the encoder IRQ): no data crosses
- * cores except the log text.
- * ========================================================================= */
+/* FreeRTOS: core 0 = "can" (prio 3, only user of the MCP2515) + "ctrl" (prio 2,
+ * control + motors); core 1 = "log" (prio 1, USB printf). */
 #define CORE0                  (1u << 0)
 #define CORE1                  (1u << 1)
 #define CAN_TASK_PRIORITY      (tskIDLE_PRIORITY + 3)
@@ -76,7 +36,10 @@ static QueueHandle_t pos_mailbox;      // can_frame_t of the latest position fra
 static QueueHandle_t log_queue;        // log_line_t, filled by log_printf()
 static QueueHandle_t cmd_queue;        // zumo_cmd_t: START/STOP from the dashboard, tones
 static QueueHandle_t telem_mailbox;    // telemetry_t (1 slot): ctrl -> can -> Pico -> PC
+static QueueHandle_t strip_req_mailbox;// strip_req_t (1 slot): settings of the last STRIP START
+static QueueHandle_t can_tx_queue;     // can_frame_t: strip result / progress, ctrl -> can
 #define CMD_QUEUE_LEN          4
+#define CAN_TX_QUEUE_LEN       8
 static TaskHandle_t  can_task_handle;  // "ctrl" notifies it when the CAN may be started
 
 /* Written by "can", read by "ctrl" for the status line while waiting. */
@@ -84,13 +47,15 @@ static volatile bool     can_init_done = false;
 static volatile bool     can_ok = false;
 static volatile uint32_t can_frames_rx = 0;      // all frames received (any ID)
 static volatile uint8_t  can_rec = 0;            // MCP2515 receive error counter
+static volatile uint8_t  can_tec = 0;            // MCP2515 transmit error counter
+static volatile uint8_t  can_eflg = 0;           // MCP2515 error flags (0x20 bus-off...)
+static volatile uint32_t can_tx_fail = 0;        // telemetry frames not sent (no ACK)
 static volatile uint8_t  can_mode = 0;           // MCP2515 operating mode bits
 
-/* ---------------------------------------------------------------------------
- * Logging: every printf() in this file becomes log_printf(), which formats the
- * text and queues it (never blocks). The "log" task on core 1 prints it.
- * If the queue is full the line is dropped and counted.
- * ------------------------------------------------------------------------- */
+/* Tones act only after button A / START; STOP turns them off. */
+static volatile bool     tones_armed = false;
+
+/* printf() -> log queue -> "log" task on core 1 (never blocks; dropped if full). */
 typedef struct {
     char text[LOG_LINE_LEN];
 } log_line_t;
@@ -133,118 +98,74 @@ static int log_printf(const char *fmt, ...) {
 #define DEG2RAD(a)  ((a) * (float)M_PI / 180.0f)
 #define RAD2DEG(a)  ((a) * 180.0f / (float)M_PI)
 
-/* ---------------------------------------------------------------------------
- * CAN message from the Pico 2 W
- * ------------------------------------------------------------------------- */
-// Must match the Pico 2 W
-// Data layout, DLC = 8, all int16 big-endian:
-//   D0-D1 x [mm]   D2-D3 y [mm]   D4-D5 angle [0.1 deg]
-//   D6 marker id   D7 valid (1 = marker detected in this LPdata packet)
+/* 0x200 position from the Pico, DLC 8, int16 BE:
+ * x [mm], y [mm], angle [0.1 deg], D6 marker id, D7 valid. */
 #define LP_CAN_ID        0x200
 #define LP_CAN_DLC       8
 
-/* ---------------------------------------------------------------------------
- * Tones, commands and telemetry (also in wifi_LocalPositioning.c: keep equal)
- * ------------------------------------------------------------------------- */
-// FROM the Pico 2 W:
-//   0x201 tone,    DLC 4: D0 tone (0 none, 1 = A 1000 Hz, 2 = B 1600 Hz)
-//                         D1 event counter (+1 per NEW tone; the Pico repeats each
-//                         tone every 100 ms with the same counter)  D2-D3 strength
-//   0x210 command, DLC 2: D0 command (1 START, 2 STOP)  D1 id (new id = new command;
-//                         the Pico sends each one 3 times, repeats are ignored)
-// What they do:
-//   tone A        -> drive straight to the barn (last waypoint) and park
-//   tone B        -> drive straight to waypoint 1 and stop there
-//   START/button A-> the full route (waypoint 1 ... barn)
-//   STOP          -> stop the motors, wait for the next START or tone
-// TO the Pico 2 W (it forwards them over Wi-Fi to the PC dashboard), every
-// TELEM_PERIOD_MS, all int16/uint16 big-endian:
-//   0x203 pose,  DLC 8: D0-D1 x [mm]  D2-D3 y [mm]  D4-D5 heading [0.1 deg]
-//                       D6 target waypoint (1..15, 0 = none)  D7 mode (zumo_mode_t)
-//   0x204 state, DLC 8: D0-D1 commanded speed [motor units]  D2-D3 run time [0.1 s]
-//                       D4 last waypoint reached (0 = none)  D5 waypoints reached this run
-//                       D6 route (route_t)  D7 flags: bit0 running, bit1 position valid,
-//                       bit2 route finished, bits 4-7 run number (mod 16)
+/* CAN IDs (keep equal to wifi_LocalPositioning.c), all values big-endian:
+ *   0x201 tone    <- Pico  D0 tone (1 A, 2 B), D1 event counter, D2-D3 strength
+ *   0x210 command <- Pico  D0 1 START / 2 STOP / 3 STRIP, D1 id; STRIP: D2-D3 max mm,
+ *                          D4 timeout s, D5 speed/100 (0 = default)
+ *   0x203 pose    -> Pico  x mm, y mm, heading 0.1 deg, D6 target wp, D7 mode
+ *   0x204 state   -> Pico  v, run time 0.1 s, D4 last wp, D5 reached, D6 route,
+ *                          D7 flags (0 running, 1 pos valid, 2 done, 3 tones on, 4-7 run)
+ *   0x202 strip result -> Pico  D0 seq, D1 status (0 OK 1 TIMEOUT 2 NO_STRIP 3 ABORTED),
+ *                               D2-D3 TOTAL distance 0.1 mm, D4-D5 ms, D6 exit sensors,
+ *                               D7 sides measured
+ *   0x206 strip side   -> Pico  D0 seq, D1 side (1-4), D2-D3 side length 0.1 mm, D4-D5 ms,
+ *                               D6 exit sensors (one per finished side)
+ *   0x205 strip progress -> Pico  D0 seq, D1 phase, D2-D3 distance 0.1 mm, D4-D5 ms, D6 mask,
+ *                                 D7 side
+ * A tone must last TONE_HOLD_MS without a break (gap > TONE_GAP_MS = break). */
+#define TONE_HOLD_MS     3000
+#define TONE_GAP_MS      400
 #define TONE_CAN_ID      0x201
 #define CMD_CAN_ID       0x210
 #define POSE_CAN_ID      0x203
 #define STATE_CAN_ID     0x204
+#define STRIP_CAN_ID     0x202
+#define STRIP_LIVE_CAN_ID 0x205
+#define STRIP_SIDE_CAN_ID 0x206
 #define TELEM_PERIOD_MS  200
 
 #define CAN_CMD_START    1
 #define CAN_CMD_STOP     2
+#define CAN_CMD_STRIP    3
 
-/* ---------------------------------------------------------------------------
- * Heading convention of the camera
- * ------------------------------------------------------------------------- */
-// The controller assumes: heading 0 deg = pointing along +x, and the heading
-// grows when the Zumo rotates toward +y (counter-clockwise in the x-y plane),
-// the same convention as atan2f(dy, dx).
-// CHECK THIS BEFORE THE FIRST RUN: while waiting for button A the program prints
-// the heading. Point the Zumo along +x -> it must read ~0. Rotate it to the
-// left -> it must increase. If it decreases, set HEADING_SIGN to -1. If it reads
-// e.g. 90 when pointing along +x, set HEADING_OFFSET_DEG to -90.
+// Heading: 0 deg = +x, grows counter-clockwise (atan2). Check while waiting:
+// pointing along +x must read ~0 and turning left must increase it.
 #define HEADING_SIGN        1.0f
-#define HEADING_OFFSET_DEG  -1.1f   // 2 calibration runs at 3116/3000 agreed (-1.2, -1.0)
+#define HEADING_OFFSET_DEG  -1.1f   // from the calibration run
 
-/* ---------------------------------------------------------------------------
- * Stop points (sharp corners and the final waypoint)
- * ------------------------------------------------------------------------- */
-// A stop waypoint counts as reached when the distance still to go ALONG the segment
-// is below WAYPOINT_TOL_M + the expected roll (no side limit: the lookahead runs on
-// past a stop point, so passing it must always stop the robot). Measuring along the
-// segment (not a circle around the waypoint) means a robot that is off to the side
-// does not stop early, so the next leg starts on its line.
-// It is the distance the robot AIMS to stop before the waypoint (added to the roll),
-// so keep it small: run 4 with 0.03 stopped 2-4 cm short at every corner, which put
-// the robot 2-4 cm beside the next leg's line -> it swung from side to side.
+// Stop point reached when the distance left ALONG the segment < WAYPOINT_TOL_M + roll.
 #define WAYPOINT_TOL_M     0.02f
 
-// "Close enough and not getting closer": inside WAYPOINT_NEAR_M, if to_go has not
-// shrunk by at least WAYPOINT_PROGRESS_M within WAYPOINT_WAIT_MS, take the waypoint
-// as reached anyway. This stops the slow creeping at the very end (the reason
-// WAYPOINT_TOL_M had been raised) without making every stop short.
+// Inside WAYPOINT_NEAR_M with no progress for WAYPOINT_WAIT_MS -> reached anyway.
 #define WAYPOINT_NEAR_M      0.05f
 #define WAYPOINT_PROGRESS_M  0.005f
 #define WAYPOINT_WAIT_MS     600
 
-// Expected roll after the stop command (camera + CAN latency + braking). It grows
-// with the arrival speed: run 1 measured ~0.5-1 cm at v=800, ~2.4 cm at v=1044,
-// ~4.5 cm at v=1469. Model: roll = (v - STOP_ROLL_V0) * STOP_ROLL_PER_V, clamped.
+// Roll after the stop command: (v - STOP_ROLL_V0) * STOP_ROLL_PER_V, clamped.
 #define STOP_ROLL_V0       800.0f
-#define STOP_ROLL_PER_V    0.00004f   // m per motor unit above STOP_ROLL_V0 (runs 4+5 together:
-                                      // ~1 cm at v=1200, ~2.3-4 cm at v=1500-1900)
+#define STOP_ROLL_PER_V    0.00004f   // m per motor unit above STOP_ROLL_V0
 #define STOP_ROLL_MAX_M    0.045f
 
-// Corners that turn more than this are NOT cut: stop on the waypoint, rotate, go on.
-// Smaller corners are followed smoothly. 30 = also the 45 deg corners (waypoints 11-13)
-// are stop + rotate: the tracks can't curve tightly enough to take them smoothly.
+// Corners sharper than this: stop + rotate in place instead of a smooth curve.
 #define SHARP_CORNER_DEG   30.0f
 
-/* ---------------------------------------------------------------------------
- * Regulated Pure Pursuit parameters
- * ------------------------------------------------------------------------- */
-// Distance between the centres of the left and right tracks [m]. MEASURE IT.
-// Tracks skid when turning, so the effective value is often a bit larger:
-// if the Zumo makes wider curves than it should, increase it.
-// Run 3 (0.10): on straight legs a commanded curve of k=3-4 turned the robot only
-// ~5-10 deg/s (under-steer), so it corrected too slowly and swung 2-3 cm past the line.
+// --- Regulated Pure Pursuit ---
+// Track width [m] (raise it if the Zumo curves wider than it should).
 #define TRACK_WIDTH_M      0.15f
 
-// Lookahead distance Ld [m]. It grows with the speed, between MIN and MAX.
-// Bigger = smoother but cuts more; smaller = tighter but can snake.
-// Keep LD_MAX well below the 0.15 m spacing between the parallel legs.
+// Lookahead Ld [m], grows with speed (keep LD_MAX < 0.15 m leg spacing).
 #define LD_MIN_M           0.12f
 #define LD_MAX_M           0.18f
 
 // Forward speed in motor units (this is the RIGHT track; the left one gets LEFT_GAIN).
 #define V_MAX              2500.0f
-#define V_MIN              1100.0f  // never slower than this while driving (run 5: at 800 the
-                                    // robot stalled/crawled the last 2-3 cm before waypoints)
-// Left/right calibration: left track needs a bit more power to drive straight.
-// History: MotorTests 1602/1500 -> calibration run 1616/1500 -> at higher speed
-// the calibration run (CAL_LSPEED/CAL_RSPEED = 3116/3000) suggests 2180/2000
-// (not tried yet: test it in its own run after the stop detection change).
+#define V_MIN              1100.0f  // below this the robot stalls near waypoints
+// Left track needs a bit more power to drive straight.
 #define LEFT_GAIN          (2116.0f / 2000.0f)
 // Allowed range of motors_set_speeds().
 #define MOTOR_LIMIT        6000
@@ -254,12 +175,7 @@ static int log_printf(const char *fmt, ...) {
 // Approach regulation: start slowing down this far before a stop point.
 #define APPROACH_DIST_M    0.16f
 
-/* ---------------------------------------------------------------------------
- * Rotate in place (start, sharp corners, or when L ends up far to the side)
- * ------------------------------------------------------------------------- */
-// Turning in place (left = -speed, right = +speed, like tractor_rotate_left).
-// Speed is proportional to the angle error, clamped between MIN and MAX so the
-// Zumo slows down as it lines up (the position arrives ~100 ms late).
+// --- Rotate in place: speed proportional to the angle error, clamped ---
 #define TURN_MAX_SPEED   2475
 #define TURN_MIN_SPEED   1650
 #define TURN_KP          25.0f   // motor speed per degree of angle error
@@ -269,20 +185,11 @@ static int log_printf(const char *fmt, ...) {
 #define ROTATE_ENTER_DEG 25.0f
 #define ROTATE_EXIT_DEG  12.0f
 
-// Latency compensation while rotating in place. The position arrives late, so when
-// the camera says "lined up" the robot has already turned further (run 3: 20-25 deg
-// overshoot after every rotation, e.g. WP3 -> extra rotations on the short leg 3->4).
-// So the robot predicts its heading ROTATE_LATENCY_S ahead with the measured turn rate
-// and uses that predicted angle to slow down and to stop rotating.
-// Still overshooting -> increase it; stops rotating too early -> decrease it.
+// Predict the heading this far ahead while rotating (camera latency): more if it
+// still overshoots, less if it stops too early.
 #define ROTATE_LATENCY_S 0.25f
 
-// Adaptive stall rescue for rotating in place. Every TURN_STALL_MS:
-//   heading moved < TURN_STALL_DEG  -> stuck: add TURN_BOOST_STEP (up to TURN_BOOST_MAX)
-//   heading moved > TURN_FAST_DEG   -> turning well: remove TURN_BOOST_DECAY
-// So the boost finds "just enough" power by itself (battery level and floor grip
-// change during a run) without staying high and overshooting. Cleared when the
-// robot leaves ROTATE mode.
+// Rotation stall rescue: every TURN_STALL_MS add/remove boost if it barely/fast turns.
 #define TURN_STALL_DEG   2.0f
 #define TURN_FAST_DEG    5.0f
 #define TURN_STALL_MS    400
@@ -290,33 +197,68 @@ static int log_printf(const char *fmt, ...) {
 #define TURN_BOOST_DECAY 150
 #define TURN_BOOST_MAX   2000
 
-// Stall rescue while driving: if the robot moves less than DRIVE_STALL_M within
-// DRIVE_STALL_MS in DRIVE mode (curve too tight for the tracks), switch to ROTATE,
-// where the turn stall boost takes over.
+// Drive stall: moved < DRIVE_STALL_M in DRIVE_STALL_MS -> rotate in place instead.
 #define DRIVE_STALL_M    0.01f
 #define DRIVE_STALL_MS   500
 
 // Stop if the position updates stop arriving.
 #define CAN_TIMEOUT_MS   500
 
-/* ---------------------------------------------------------------------------
- * Calibration run (straight line test)
- * ------------------------------------------------------------------------- */
-// 1 = after button A drive CAL_DISTANCE_M straight, stop and print the measured
-//     values (heading offset, drift, speed, overshoot). The waypoints are NOT driven.
-// 2 = turn test: rotate in place at increasing speeds and print how many deg/s each
-//     speed really turns -> the lowest working speed is your TURN_MIN_SPEED.
-// 0 = normal waypoint following.
-#define CALIBRATION_RUN   0
-#define TT_SPEED_FIRST    600     // turn test: first speed tried
-#define TT_SPEED_LAST     3000    // turn test: last speed tried
-#define TT_SPEED_STEP     300     // turn test: step between speeds
-#define TT_TIME_MS        1000    // turn test: how long each speed is applied
-#define CAL_DISTANCE_M    0.50f   // how far to drive [m] (measured by the camera)
-#define CAL_LSPEED        3116   // the speeds being tested (your MotorTests values)
-#define CAL_RSPEED        3000
-#define CAL_MAX_TIME_S    8.0f    // safety: give up if 50 cm takes longer than this
-#define CAL_SAMPLES       5       // position samples averaged at start and end
+// 1 = strip sensor monitor: motors off, prints encoders + raw IR (calibration), 0 = normal.
+#define STRIP_MONITOR     0
+
+/* --- Strip measurement (strip_run()) ---
+ * LED blinks, IR reference read standing still, drive straight (encoders), each
+ * sensor's reference follows the gradient slowly; when >= STRIP_EXIT_SENSORS jump by
+ * > max(STRIP_JUMP_ABS, STRIP_JUMP_REL * ref) the distance is frozen, confirmed, brake.
+ * The strip is a SQUARE: at each corner the robot centres itself on the corner, turns
+ * 90 deg (STRIP_TURN_DIR first; if the sensors see no strip there, the other way) and
+ * measures the next side. Result: each side + the total.
+ * Distance = travel of the sensor line (front of the robot). */
+#define BUTTON_A_STARTS_STRIP  0      // 1 = button A starts a strip measurement instead
+                                      //     of the route (test without the dashboard)
+#define STRIP_SPEED          1200     // default forward speed [motor units]
+#define STRIP_SPEED_MIN       800     // limits for the speed sent by the dashboard
+#define STRIP_SPEED_MAX      3000
+#define STRIP_MAX_DIST_MM    1400     // default stop distance (mat ~1.3-1.4 m)
+#define STRIP_TIMEOUT_S        60     // default time limit for the whole square
+#define STRIP_SIDES             4     // sides of the square to measure
+#define STRIP_TURN_DIR          1     // first corner tries +1 = LEFT, -1 = RIGHT
+#define STRIP_WIDTH_MM         50     // strip width (the corner is a WIDTH x WIDTH square)
+#define STRIP_SENSOR_AHEAD_MM  40     // line sensors ahead of the turning centre
+#define STRIP_TURN90_M     0.0815f    // each track's travel for 90 deg in place (blink:
+                                      // 650 counts); turns too far -> lower it
+#define STRIP_TURN_SPEED     1800     // corner turn power
+#define STRIP_MOVE_SPEED     1100     // corner positioning power
+#define STRIP_CORNER_SETTLE_MS 250    // stand still after each corner move
+#define STRIP_RAMP_MS         250     // speed ramp at the start (no wheel slip)
+#define STRIP_ARM_BLINKS        3     // LED blinks before moving (200 ms each)
+#define STRIP_LOOP_MS           2     // pause between samples (+ ~1 ms sensor read)
+
+// Encoders. Blink measured -7976.5 counts per metre: forward = negative counts.
+// CALIBRATE with STRIP_MONITOR 1 (push the robot exactly 1 m by hand).
+#define ENC_COUNTS_PER_M   7976.5f
+#define ENC_LEFT_SIGN       (-1)
+#define ENC_RIGHT_SIGN      (-1)
+#define STRIP_KP            6.0f      // motor units per count of left-right difference
+#define STRIP_CORR_MAX       500      // limit of that correction
+
+// Edge detection (raw sensor values 0..1024, higher = darker).
+#define STRIP_REF_SAMPLES      20     // readings averaged for the reference
+#define STRIP_JUMP_ABS        150     // a jump is at least this many raw units...
+#define STRIP_JUMP_REL       0.35f    // ...and at least this fraction of the reference
+#define STRIP_EXIT_SENSORS      3     // sensors that must jump together (of 5)
+#define STRIP_CONFIRM_SAMPLES   3     // following samples that must agree (>= N-1 jumping)
+#define STRIP_BASE_TAU_M     0.02f    // the reference follows the gradient over ~2 cm
+#define STRIP_SIDE_RELEARN_M 0.03f    // one sensor jumping alone this long = side edge: relearn
+#define STRIP_MIN_DIST_M     0.005f   // edge closer than this -> NO_STRIP
+#define STRIP_STALL_MS        800     // not moving STRIP_STALL_M in this time -> ABORTED
+#define STRIP_STALL_M        0.002f
+#define STRIP_LOG_MS           50     // "STRIP d=..." serial line period (calibration data)
+#define STRIP_LIVE_MS         100     // 0x205 progress frame period
+#define STRIP_RESULT_REPEATS    3     // copies of the 0x202 result
+#define STRIP_TX_GAP_MS        15     // gap between strip frames (the Pico reads every 10 ms)
+#define STRIP_MONITOR_MS      100     // STRIP_MONITOR print period
 
 /* One decoded position sample, converted to SI-friendly units. */
 typedef struct {
@@ -333,12 +275,10 @@ typedef struct {
     float y;
 } waypoint_t;
 
-/* The route: waypoints 1..14 (index 0 here = waypoint 1). */
-// The LAST waypoint is the barn: the tractor parks there precisely and turns to
-// BARN_CAMERA_ANGLE_DEG (see "Parking at the barn"), then rests.
+/* Waypoints 1..15 (index 0 = waypoint 1); the last one is the barn. */
 static const waypoint_t waypoints[] = {
-    {-0.36f, 1.10f}, {-0.22f, 1.11f}, {-0.22f, 0.36f}, {-0.07f, 0.36f}, {-0.07f, 1.10f},
-    { 0.07f, 1.10f}, { 0.07f, 0.42f}, { 0.22f, 0.42f}, { 0.22f, 1.11f}, { 0.36f, 1.10f},
+    {-0.36f, 1.10f}, {-0.22f, 1.10f}, {-0.22f, 0.36f}, {-0.07f, 0.36f}, {-0.07f, 1.10f},
+    { 0.07f, 1.10f}, { 0.07f, 0.42f}, { 0.22f, 0.42f}, { 0.22f, 1.10f}, { 0.36f, 1.10f},
     { 0.36f, 0.23f}, { 0.28f, 0.15f}, {-0.28f, 0.15f}, {-0.36f, 0.23f}, {0.67f, -1.01f}
 };
 #define PATH_LEN ((int)(sizeof(waypoints) / sizeof(waypoints[0])))
@@ -347,17 +287,13 @@ static const waypoint_t waypoints[] = {
 typedef enum {
     ROUTE_FULL = 0,   // START / button A: start -> waypoint 1 -> ... -> barn
     ROUTE_BARN = 1,   // tone A: straight to the barn (last waypoint)
-    ROUTE_WP1  = 2    // tone B: straight to waypoint 1
+    ROUTE_WP1  = 2,   // tone B: straight to waypoint 1
+    ROUTE_STRIP = 3   // not a route: the strip measurement (dashboard MEASURE STRIP)
 } route_t;
-static const char *const ROUTE_NAME[] = { "FULL", "BARN", "WP1" };
+static const char *const ROUTE_NAME[] = { "FULL", "BARN", "WP1", "STRIP" };
 
-/* The path actually driven, built when a route starts:
- *     path[0] = where the robot is when it starts
- *     FULL: path[1] = waypoint 1, path[2] = waypoint 2, ... path[PATH_LEN] = the barn
- *     BARN: path[1] = the barn        WP1: path[1] = waypoint 1
- * path_wp[i] = the waypoint number of path[i] (0 = the start point), used in the
- * log and the telemetry so "waypoint n" always means the same place.
- * Segment i goes from path[i] to path[i + 1]. */
+/* Path driven: path[0] = start position, then the route's waypoints.
+ * path_wp[i] = waypoint number of path[i]; segment i = path[i] -> path[i+1]. */
 static waypoint_t path[PATH_LEN + 1];
 static int path_wp[PATH_LEN + 1];
 static int path_len = PATH_LEN + 1;
@@ -367,8 +303,16 @@ static route_t route = ROUTE_FULL;
 typedef enum { MODE_TURN, MODE_DRIVE } drive_mode_t;
 
 /* Commands for "ctrl", from the dashboard (CAN 0x210) or a tone (CAN 0x201). */
-typedef enum { CMD_START, CMD_STOP, CMD_TONE_A, CMD_TONE_B } zumo_cmd_t;
-static const char *const CMD_NAME[] = { "START", "STOP", "TONE A (1000 Hz)", "TONE B (1600 Hz)" };
+typedef enum { CMD_START, CMD_STOP, CMD_TONE_A, CMD_TONE_B, CMD_STRIP } zumo_cmd_t;
+static const char *const CMD_NAME[] = { "START", "STOP", "TONE A (1000 Hz)", "TONE B (1600 Hz)",
+                                        "STRIP START" };
+
+/* Settings of a strip measurement (from the 0x210 STRIP START frame). */
+typedef struct {
+    uint16_t max_mm;      // stop after this distance (0 = STRIP_MAX_DIST_MM)
+    uint8_t  timeout_s;   // stop after this time (0 = STRIP_TIMEOUT_S)
+    uint16_t speed;       // forward speed [motor units] (0 = STRIP_SPEED)
+} strip_req_t;
 
 /* What the robot is doing, sent in the telemetry (D7 of 0x203). */
 typedef enum {
@@ -379,7 +323,8 @@ typedef enum {
     ZM_MARKER_LOST,      // camera lost the marker -> stopped
     ZM_NO_POSITION,      // no CAN position for CAN_TIMEOUT_MS -> stopped
     ZM_PARKING,          // parking pulses at the barn
-    ZM_DONE              // route finished
+    ZM_DONE,             // route finished
+    ZM_STRIP             // strip measurement running
 } zumo_mode_t;
 
 /* Everything the telemetry frames carry. "ctrl" owns the master copy (tm) and
@@ -398,9 +343,7 @@ typedef struct {
     absolute_time_t run_start, run_end;
 } telemetry_t;
 
-/* ===========================================================================
- * CAN helpers
- * ========================================================================= */
+/* --- CAN helpers --- */
 
 /* Join two bytes (high byte first = big-endian) into a signed 16-bit value. */
 static int16_t be16(const uint8_t *d) {
@@ -426,9 +369,7 @@ static void print_frame(const can_frame_t *f) {
     for (int i = 0; i < f->dlc; i++) printf("%02X ", f->data[i]);
 }
 
-/* ===========================================================================
- * Small math helpers
- * ========================================================================= */
+/* --- Math helpers --- */
 
 /* Bring any angle into the range (-180, 180] deg, so that e.g. 350 deg becomes
  * -10 deg and the Zumo always turns the short way round. */
@@ -458,9 +399,7 @@ static float dist2d(float ax, float ay, float bx, float by) {
     return sqrtf(dx * dx + dy * dy);
 }
 
-/* ===========================================================================
- * Path helpers
- * ========================================================================= */
+/* --- Path helpers --- */
 
 /* How many degrees the path turns at waypoint i (between segment i-1 and segment i).
  * 0 = straight on, 90 = right-angle corner. The first and last point have no corner. */
@@ -473,9 +412,7 @@ static float corner_angle_deg(int i) {
     return fabsf(wrap_deg(RAD2DEG(dir_out - dir_in)));
 }
 
-/* Must the Zumo stop on the END waypoint of segment 'seg'?
- * Yes for waypoint 1 (end of the start segment, so it is never skipped),
- * for the final waypoint and for sharp corners. */
+/* Stop on the end of segment 'seg'? (waypoint 1, last waypoint, sharp corners) */
 static bool is_stop_point(int seg) {
     return seg == 0 || seg >= LAST_SEG || corner_angle_deg(seg + 1) > SHARP_CORNER_DEG;
 }
@@ -492,10 +429,7 @@ static float distance_to_stop(float x, float y, int seg) {
     return d;
 }
 
-/* Where is the robot relative to segment 'seg' (P1 -> P2)?
- *   *to_go = distance still to drive along the segment to P2 (< 0 = already past P2)
- *   *side  = distance to the side of the segment line (> 0 = left of it)
- * u = unit vector along the segment; to_go = (P2 - robot).u, side = cross(u, robot - P1). */
+/* Position relative to segment 'seg': distance left along it, and side offset (> 0 = left). */
 static void segment_offsets(float x, float y, int seg, float *to_go, float *side) {
     float P1_x = path[seg].x,     P1_y = path[seg].y;
     float P2_x = path[seg + 1].x, P2_y = path[seg + 1].y;
@@ -516,20 +450,10 @@ static float stop_roll_m(float v) {
     return clamp_f((v - STOP_ROLL_V0) * STOP_ROLL_PER_V, 0.0f, STOP_ROLL_MAX_M);
 }
 
-/* ===========================================================================
- * Step 1 - Lookahead point
- * ========================================================================= */
+/* --- RPP step 1: lookahead point --- */
 
-/* Find the lookahead point L on segment 'seg' (P1 -> P2): the point where a circle of
- * radius Ld around the robot (x, y) crosses the segment, as far along it as possible.
- *
- * Any point on the segment is P = P1 + t * d, with d = P2 - P1 and t from 0 (at P1)
- * to 1 (at P2). Putting that into |P - robot|^2 = Ld^2 gives a quadratic in t:
- *     a t^2 + b t + c = 0,  a = d.d,  b = 2 f.d,  c = f.f - Ld^2,  f = P1 - robot
- * The larger root (-b + sqrt(disc)) / 2a is the crossing further along the path.
- *
- * Returns true if L lies on the circle (normal case), false if the robot is so far
- * from the segment that the circle does not reach it (then L is a fallback point). */
+/* Lookahead point L: where the Ld circle around the robot crosses segment 'seg'
+ * (larger root of the circle/line quadratic). false = circle misses, fallback point. */
 static bool find_L(float x, float y, int seg, float Ld, waypoint_t *L) {
     float P1_x = path[seg].x;        // start of the segment
     float P1_y = path[seg].y;
@@ -551,11 +475,7 @@ static bool find_L(float x, float y, int seg, float Ld, waypoint_t *L) {
         return true;
     }
 
-    // Segment ends at a STOP point: treat the line as going on past P2 (t may be > 1).
-    // Then L always stays Ld ahead ON the line, also in the last few cm, and the robot
-    // drives straight along the line until the stop check fires. (Aiming at P2 itself
-    // made the robot swing back and forth around it: a point 3 cm away gives a huge
-    // curvature for a 1 cm side error.)
+    // Stop point: extend the line past P2 so L stays Ld ahead (no swinging at the end).
     bool extend = is_stop_point(seg);
     float t_max = extend ? 1e6f : 1.0f;
 
@@ -582,9 +502,7 @@ static bool find_L(float x, float y, int seg, float Ld, waypoint_t *L) {
         }
     }
 
-    // Fallback: the robot is too far off the path. Take the point on the segment
-    // closest to the robot (projection) and move Ld further along the segment.
-    // Chasing that point brings the robot back onto the path at an angle.
+    // Too far off the path: closest point on the segment, moved Ld further along.
     float t_proj = -(fx * dx + fy * dy) / a;               // projection of the robot, 0..1 on the segment
     float t = clamp_f(t_proj + Ld / Tdistance, 0.0f, t_max);
     L->x = P1_x + t * dx;
@@ -592,20 +510,10 @@ static bool find_L(float x, float y, int seg, float Ld, waypoint_t *L) {
     return false;
 }
 
-/* ===========================================================================
- * Step 2 - Pure pursuit
- * ========================================================================= */
+/* --- RPP step 2: pure pursuit --- */
 
-/* Curvature of the arc that takes the robot from (x, y), facing theta_deg, to L.
- *
- * First L is expressed in the ROBOT's frame (x_local = ahead, y_local = to the left):
- *     x_local =  cos(theta) dx + sin(theta) dy
- *     y_local = -sin(theta) dx + cos(theta) dy
- * Pure pursuit curvature:  kappa = 2 * y_local / dist^2   [1/m]
- *     kappa > 0 -> curve left, kappa < 0 -> curve right, 0 -> straight; radius = 1/|kappa|.
- *
- * Also returns alpha_deg: the angle of L seen from the robot's nose
- * (0 = straight ahead, +90 = to the left, 180 = behind). */
+/* Curvature to L: kappa = 2 * y_local / dist^2 (> 0 = left). alpha_deg = angle of L
+ * from the robot's nose. */
 static float pure_pursuit(float x, float y, float theta_deg, waypoint_t L, float *alpha_deg) {
     float theta = DEG2RAD(theta_deg);   // sinf/cosf need radians
     float dx = L.x - x;                 // robot -> L, in field coordinates
@@ -621,16 +529,9 @@ static float pure_pursuit(float x, float y, float theta_deg, waypoint_t L, float
     return 2.0f * y_local / dist_sq;
 }
 
-/* ===========================================================================
- * Step 3 - Regulation (the "R" in RPP)
- * ========================================================================= */
+/* --- RPP step 3: speed regulation --- */
 
-/* Forward speed for this step, starting from V_MAX and reduced by:
- *   - curvature regulation: on an arc tighter than R_MIN_M, scale by R / R_MIN
- *     (tight curve -> slow, so the tracks don't skid and latency hurts less)
- *   - approach regulation: within APPROACH_DIST_M of a stop point, scale by
- *     distance / APPROACH_DIST (smooth stop instead of overshooting)
- * and never below V_MIN, so the motors don't stall. */
+/* Speed: V_MAX, slower on tight curves and near stop points, never below V_MIN. */
 static float regulated_speed(float kappa, float stop_dist) {
     float v = V_MAX;
 
@@ -656,14 +557,9 @@ static float lookahead_for_speed(float v) {
     return LD_MIN_M + ratio * (LD_MAX_M - LD_MIN_M);
 }
 
-/* ===========================================================================
- * Step 4 - Motors
- * ========================================================================= */
+/* --- RPP step 4: motors --- */
 
-/* Drive along an arc of curvature kappa at forward speed v (differential drive):
- *     v_left  = v * (1 - kappa * W/2)      inner track slower ...
- *     v_right = v * (1 + kappa * W/2)      ... outer track faster
- * The left track also gets LEFT_GAIN so that kappa = 0 really drives straight. */
+/* Differential drive: v * (1 -/+ kappa * W/2), left track scaled by LEFT_GAIN. */
 static void drive_curvature(float v, float kappa) {
     float v_left  = v * (1.0f - kappa * TRACK_WIDTH_M / 2.0f) * LEFT_GAIN;
     float v_right = v * (1.0f + kappa * TRACK_WIDTH_M / 2.0f);
@@ -671,9 +567,7 @@ static void drive_curvature(float v, float kappa) {
                       clamp_i32((int32_t)v_right, -MOTOR_LIMIT, MOTOR_LIMIT));
 }
 
-/* Rotate in place toward an angle error (deg, > 0 = turn left), slower as it shrinks.
- * 'boost' is extra speed added by the stall rescue when the robot does not turn.
- * Returns the speed used, for the log. */
+/* Rotate in place toward err_deg (> 0 = left) + stall boost. Returns the speed. */
 static int32_t rotate_in_place(float err_deg, int32_t boost) {
     int32_t s = clamp_i32((int32_t)(TURN_KP * fabsf(err_deg)), TURN_MIN_SPEED, TURN_MAX_SPEED);
     s = clamp_i32(s + boost, 0, MOTOR_LIMIT);
@@ -685,9 +579,7 @@ static int32_t rotate_in_place(float err_deg, int32_t boost) {
     return s;
 }
 
-/* ===========================================================================
- * Calibration run: drive straight, stop, print the values to tune
- * ========================================================================= */
+/* --- Position helpers --- */
 
 /* Throw away the position waiting in the mailbox (it is old). */
 static void drain_rx(void) {
@@ -719,9 +611,7 @@ static bool wait_position(lp_data_t *out, uint32_t timeout_ms) {
     return false;
 }
 
-/* Average n samples while the robot stands still (removes camera noise).
- * The angle is averaged as a unit vector (cos, sin), so that e.g. 179 and -179
- * average to 180 and not to 0. */
+/* Average n still positions (angle averaged as a unit vector). */
 static bool average_pose(int n, float *x, float *y, float *angle_raw) {
     float sx = 0, sy = 0, sc = 0, ss = 0;
     for (int i = 0; i < n; i++) {
@@ -738,166 +628,8 @@ static bool average_pose(int n, float *x, float *y, float *angle_raw) {
     return true;
 }
 
-/* Turn test: rotate in place at TT_SPEED_FIRST, +TT_SPEED_STEP, ... TT_SPEED_LAST for
- * TT_TIME_MS each (alternating right/left so the robot stays where it is), and print
- * how many degrees per second the camera says it really turned at each speed.
- * The lowest speed that turns clearly (> 20 deg/s) is a good TURN_MIN_SPEED. */
-static void turn_test(void) {
-    printf("\n=== TURN TEST: rotate in place, %d..%d step %d, %d ms each ===\n",
-           TT_SPEED_FIRST, TT_SPEED_LAST, TT_SPEED_STEP, TT_TIME_MS);
-
-    int32_t first_working = -1;   // lowest speed that turned > 20 deg/s
-    bool right = true;            // alternate direction each step
-    for (int32_t s = TT_SPEED_FIRST; s <= TT_SPEED_LAST; s += TT_SPEED_STEP) {
-        /* Heading before, averaged while standing still. */
-        float x0, y0, a0;
-        drain_rx();
-        if (!average_pose(3, &x0, &y0, &a0)) {
-            printf("No camera position -> ABORT\n");
-            return;
-        }
-
-        /* Turn for TT_TIME_MS at speed s. */
-        if (right) motors_set_speeds(s, -s);
-        else       motors_set_speeds(-s, s);
-        sleep_ms(TT_TIME_MS);
-        motors_set_speeds(0, 0);
-        sleep_ms(600);                         // let it settle and the camera catch up
-
-        /* Heading after. */
-        float x1, y1, a1;
-        drain_rx();
-        if (!average_pose(3, &x1, &y1, &a1)) {
-            printf("No camera position -> ABORT\n");
-            return;
-        }
-
-        float turned = fabsf(wrap_deg(a1 - a0));                    // degrees actually turned
-        float rate = turned / (TT_TIME_MS / 1000.0f);               // deg/s
-        float moved = dist2d(x0, y0, x1, y1);                       // should stay ~0 for in-place
-        printf("TURN %s speed=%4ld -> turned %5.1f deg  = %6.1f deg/s  (centre moved %.3f m)%s\n",
-               right ? "RIGHT" : "LEFT ", (long)s, turned, rate, moved,
-               rate < 20.0f ? "  <- too weak" : "");
-        if (first_working < 0 && rate >= 20.0f) first_working = s;
-        right = !right;
-    }
-
-    printf("\n=============== RESULTS ===============\n");
-    if (first_working < 0) {
-        printf("No speed turned the robot! Check battery, motors and the floor.\n");
-    } else {
-        printf("-> set TURN_MIN_SPEED to about %ld (lowest working %ld + margin)\n",
-               (long)(first_working + TT_SPEED_STEP / 2), (long)first_working);
-        printf("-> set TURN_MAX_SPEED about 1.5x that, and look at deg/s for overshoot:\n");
-        printf("   at ~5 positions/s the robot turns (deg/s / 5) degrees between updates,\n");
-        printf("   keep that below ROTATE_EXIT_DEG*2 for TURN_MIN_SPEED.\n");
-    }
-    printf("=======================================\n");
-}
-
-/* Drive CAL_DISTANCE_M straight at CAL_LSPEED/CAL_RSPEED, then print:
- *   - HEADING_OFFSET_DEG : difference between where the robot really went and the
- *                          heading the camera reports
- *   - drift / LEFT_GAIN  : how much the robot curved, and the left speed that fixes it
- *   - speed              : m/s at these motor values
- *   - overshoot          : how far it rolled after the stop command (latency) */
-static void calibration_run(void) {
-    printf("\n=== CALIBRATION RUN: %.0f cm straight at L=%d R=%d ===\n",
-           CAL_DISTANCE_M * 100.0f, CAL_LSPEED, CAL_RSPEED);
-
-    /* 1. Start pose, averaged while standing still. */
-    float x0, y0, a0;
-    if (!average_pose(CAL_SAMPLES, &x0, &y0, &a0)) {
-        printf("No camera position -> ABORT\n");
-        return;
-    }
-    printf("START x=%.3f y=%.3f raw_angle=%.1f\n", x0, y0, a0);
-
-    /* 2. Drive straight and log every position until 50 cm are covered. */
-    absolute_time_t t_start = get_absolute_time();
-    motors_set_speeds(CAL_LSPEED, CAL_RSPEED);
-
-    float sc = 0, ss = 0;            // sum of the raw angle as a unit vector (for the mean)
-    float travelled = 0;             // distance from start when we decided to stop
-    lp_data_t lp;
-    while (true) {
-        if (!wait_position(&lp, CAN_TIMEOUT_MS)) {
-            motors_set_speeds(0, 0);
-            printf("No position for %d ms -> ABORT\n", CAN_TIMEOUT_MS);
-            return;
-        }
-        float t = absolute_time_diff_us(t_start, get_absolute_time()) / 1e6f;
-        travelled = dist2d(x0, y0, lp.x, lp.y);
-        sc += cosf(DEG2RAD(lp.angle));
-        ss += sinf(DEG2RAD(lp.angle));
-        printf("CAL t=%.2f x=%.3f y=%.3f raw=%.1f hdg=%.1f dist=%.3f\n",
-               t, lp.x, lp.y, lp.angle, heading_deg(&lp), travelled);
-
-        if (travelled >= CAL_DISTANCE_M) break;          // done
-        if (t > CAL_MAX_TIME_S) {
-            motors_set_speeds(0, 0);
-            printf("Time limit -> ABORT (is the robot moving?)\n");
-            return;
-        }
-    }
-    motors_set_speeds(0, 0);
-    float t_drive = absolute_time_diff_us(t_start, get_absolute_time()) / 1e6f;
-
-    /* 3. Let it settle, then measure the real end pose. */
-    sleep_ms(1000);
-    drain_rx();
-    float x1, y1, a1;
-    if (!average_pose(CAL_SAMPLES, &x1, &y1, &a1)) {
-        printf("No camera position at the end -> ABORT\n");
-        return;
-    }
-    printf("END   x=%.3f y=%.3f raw_angle=%.1f\n", x1, y1, a1);
-
-    /* 4. Results. */
-    float dx = x1 - x0, dy = y1 - y0;
-    float dist = sqrtf(dx * dx + dy * dy);                    // real distance driven
-    float travel_dir = RAD2DEG(atan2f(dy, dx));               // where it really went [deg]
-    float raw_mean = RAD2DEG(atan2f(ss, sc));                 // what the camera said, on average
-    float new_offset = wrap_deg(travel_dir - HEADING_SIGN * raw_mean);
-
-    float turned = HEADING_SIGN * wrap_deg(a1 - a0);          // > 0 = it curved to the left
-    float kappa = DEG2RAD(turned) / dist;                     // curvature of that drift [1/m]
-    // Curving left means the right track is faster: scale the left speed up by (1 + kappa*W).
-    float new_left = CAL_LSPEED * (1.0f + kappa * TRACK_WIDTH_M);
-
-    float speed = travelled / t_drive;                        // m/s (includes start-up)
-    float overshoot = dist - travelled;                       // rolled after the stop command
-
-    printf("\n=============== RESULTS ===============\n");
-    printf("Distance driven     : %.3f m (stop decided at %.3f m)\n", dist, travelled);
-    printf("Travel direction    : %.1f deg   camera heading (mean raw): %.1f deg\n",
-           travel_dir, raw_mean);
-    printf("-> set HEADING_OFFSET_DEG to %.1f   (now %.1f)\n", new_offset, HEADING_OFFSET_DEG);
-    printf("Heading change      : %.1f deg (%s)\n", turned,
-           fabsf(turned) < 2.0f ? "straight enough" : (turned > 0 ? "curves LEFT" : "curves RIGHT"));
-    printf("-> straight with L=%.0f R=%d  -> LEFT_GAIN = %.4f   (now %.4f)\n",
-           new_left, CAL_RSPEED, new_left / CAL_RSPEED, LEFT_GAIN);
-    printf("Speed               : %.3f m/s at R=%d (%.0f motor units per m/s)\n",
-           speed, CAL_RSPEED, CAL_RSPEED / speed);
-    printf("Overshoot after stop: %.3f m at R=%d  (compare with stop_roll_m(): %.3f)\n",
-           overshoot, CAL_RSPEED, stop_roll_m((float)CAL_RSPEED));
-    printf("=======================================\n");
-}
-
-/* ===========================================================================
- * Parking at the barn (the last waypoint)
- *
- * The path follower stops "close enough" and facing along the last leg. Here
- * the tractor fixes that in SHORT PULSES, because the camera position arrives
- * ~0.25 s late and the motors cannot turn slowly (continuous control overshoots):
- *     stand still -> fresh averaged pose -> one short turn or drive pulse -> repeat
- *   1. Position: turn to face the barn point (or back up if it is just behind),
- *      then drive a pulse toward it, until closer than PARK_POS_TOL_M.
- *   2. Heading: turn pulses until within PARK_HEADING_TOL_DEG of the barn angle.
- *      Turning shifts the marker a little, so the position is re-checked after.
- * Pulse length = error / rate, and the rate (deg/ms, m/ms) is LEARNED from what
- * each pulse really did, so it adapts to battery level and floor grip.
- * ========================================================================= */
+/* --- Parking at the barn: short turn/drive pulses with fresh camera poses (latency),
+ * first the position, then the heading; pulse rates are learned. --- */
 #define PARK_AT_END            1        // 0 = just stop at the last waypoint (old behaviour)
 #define BARN_CAMERA_ANGLE_DEG  93.0f    // final angle AS THE CAMERA REPORTS IT (raw angle)
 #define PARK_POS_TOL_M         0.015f   // position accepted when closer than this
@@ -1023,45 +755,81 @@ static void park_at(float tx, float ty, float target_hdg) {
            PARK_MAX_STEPS, dist2d(x, y, tx, ty) * 100.0f, wrap_deg(target_hdg - h));
 }
 
-/* ===========================================================================
- * "can" task (core 0, highest priority): the only user of the MCP2515.
- *
- * Waits until "ctrl" says the start-up text is out, brings the controller up
- * (500 kbps, normal mode), then every CAN_POLL_MS empties the receive buffers:
- *   0x200 position -> pos_mailbox, overwriting an unread one (newest wins)
- *   0x201 tone     -> CMD_TONE_A / CMD_TONE_B into cmd_queue, once per new tone
- *   0x210 command  -> CMD_START / CMD_STOP into cmd_queue, once per new id
- * Every TELEM_PERIOD_MS it sends the telemetry (0x203 + 0x204) to the Pico.
- * Once a second it reads REC and the mode for the status line.
- * (The MCP2515 INT pin, GP29, could wake this task instead of polling; it is
- * not used yet because the encoders will need the GPIO IRQ callback.)
- * ========================================================================= */
+/* --- "can" task: polls the MCP2515, routes received frames, sends telemetry and
+ * strip frames --- */
 static void queue_cmd(zumo_cmd_t c) {
     if (xQueueSend(cmd_queue, &c, 0) != pdTRUE) {
         printf("Command %s dropped (queue full)\n", CMD_NAME[c]);
     }
 }
 
-/* Tone and command frames are repeated by the Pico: act only on a NEW event
- * counter / id. A tone frame with tone 0 just says "the tone ended". */
+/* A tone acts once, after TONE_HOLD_MS without a break, and only if tones are armed. */
+static void handle_tone(uint8_t tone, uint8_t event) {
+    static uint8_t    hold_tone = 0;          // tone being held (0 = none)
+    static uint8_t    hold_event;
+    static TickType_t hold_start, last_seen;
+    static bool       fired = false;          // this held tone already acted
+    static const char *const NAME[] = { "none", "A (1000 Hz)", "B (1600 Hz)" };
+    TickType_t now = xTaskGetTickCount();
+
+    bool same = hold_tone != 0 && tone == hold_tone && event == hold_event &&
+                (now - last_seen) <= pdMS_TO_TICKS(TONE_GAP_MS);
+    if (!same && hold_tone != 0 && !fired) {
+        printf("TONE %s stopped after %lu ms (needs %d ms): ignored\n", NAME[hold_tone],
+               (unsigned long)((last_seen - hold_start) * portTICK_PERIOD_MS), TONE_HOLD_MS);
+    }
+    if (tone != 1 && tone != 2) {             // "ended" / unknown: nothing held now
+        hold_tone = 0;
+        return;
+    }
+    if (!same) {                              // a new tone starts: count from now
+        hold_tone = tone;
+        hold_event = event;
+        hold_start = now;
+        fired = false;
+        printf("TONE %s heard: keep it for %d s to act\n", NAME[tone], TONE_HOLD_MS / 1000);
+    }
+    last_seen = now;
+    if (!fired && (now - hold_start) >= pdMS_TO_TICKS(TONE_HOLD_MS)) {
+        fired = true;
+        if (!tones_armed) {                   // not started yet (or STOP): do nothing
+            printf("TONE %s held %d s: IGNORED, tones are off until button A / START\n",
+                   NAME[tone], TONE_HOLD_MS / 1000);
+            return;
+        }
+        printf("TONE %s held %d s -> %s\n", NAME[tone], TONE_HOLD_MS / 1000,
+               tone == 1 ? "barn" : "waypoint 1");
+        queue_cmd(tone == 1 ? CMD_TONE_A : CMD_TONE_B);
+    }
+}
+
+/* Command frames are repeated by the Pico: act only on a NEW id. */
 static void handle_tone_or_command(const can_frame_t *rx) {
-    static bool    tone_seen = false, cmd_seen = false;
-    static uint8_t tone_event, cmd_id;
+    static bool    cmd_seen = false;
+    static uint8_t cmd_id;
 
     if (rx->id == TONE_CAN_ID && rx->dlc >= 2) {
-        uint8_t tone = rx->data[0], event = rx->data[1];
-        if (tone_seen && event == tone_event) return;        // repeat / end of the same tone
-        if (tone != 1 && tone != 2) return;                   // "ended" or unknown
-        tone_seen = true;
-        tone_event = event;
-        queue_cmd(tone == 1 ? CMD_TONE_A : CMD_TONE_B);
+        handle_tone(rx->data[0], rx->data[1]);
     } else if (rx->id == CMD_CAN_ID && rx->dlc >= 2) {
         uint8_t cmd = rx->data[0], id = rx->data[1];
         if (cmd_seen && id == cmd_id) return;                 // repeat of the same command
         cmd_seen = true;
         cmd_id = id;
         if (cmd == CAN_CMD_START)     queue_cmd(CMD_START);
-        else if (cmd == CAN_CMD_STOP) queue_cmd(CMD_STOP);
+        else if (cmd == CAN_CMD_STOP) {
+            tones_armed = false;                         // at once: a tone held now is ignored
+            queue_cmd(CMD_STOP);
+        }
+        else if (cmd == CAN_CMD_STRIP) {
+            strip_req_t req = { 0, 0, 0 };              // 0 = default (short frame)
+            if (rx->dlc >= 6) {
+                req.max_mm = (uint16_t)((rx->data[2] << 8) | rx->data[3]);
+                req.timeout_s = rx->data[4];
+                req.speed = (uint16_t)(rx->data[5] * 100u);
+            }
+            xQueueOverwrite(strip_req_mailbox, &req);   // settings first, then the command
+            queue_cmd(CMD_STRIP);
+        }
     }
 }
 
@@ -1090,6 +858,7 @@ static void send_telemetry(void) {
         if (run_ds > 0xFFFF) run_ds = 0xFFFF;
     }
     uint8_t flags = (t.running ? 0x01 : 0) | (t.pos_valid ? 0x02 : 0) | (t.done ? 0x04 : 0) |
+                    (tones_armed ? 0x08 : 0) |
                     (uint8_t)((t.run_id & 0x0F) << 4);
     can_frame_t state = {
         .id = STATE_CAN_ID, .dlc = 8,
@@ -1098,9 +867,30 @@ static void send_telemetry(void) {
                   t.last_reached, t.reached, t.route, flags }
     };
 
-    if (mcp2515_send_message(&pose)) {           // no ACK -> skip the second frame too
-        mcp2515_send_message(&state);
+    if (!mcp2515_send_message(&pose) || !mcp2515_send_message(&state)) {
+        can_tx_fail++;                           // no ACK: the Pico did not get it
     }
+}
+
+/* RTOS health, printed every RTOS_REPORT_S: free stack of every task (words, the
+ * lowest it ever got) and free heap (now / lowest ever). A task near 0 would
+ * overflow -> make its stack bigger. */
+#define RTOS_REPORT_S          10
+#define RTOS_LOW_STACK_WORDS   64
+static void rtos_report(void) {
+    TaskStatus_t st[12];
+    UBaseType_t n = uxTaskGetSystemState(st, 12, NULL);
+    char text[160];
+    int len = snprintf(text, sizeof text, "RTOS free stack [words]:");
+    bool low = false;
+    for (UBaseType_t i = 0; i < n && len < (int)sizeof text - 20; i++) {
+        unsigned w = (unsigned)st[i].usStackHighWaterMark;
+        low |= w < RTOS_LOW_STACK_WORDS;
+        len += snprintf(text + len, sizeof text - len, " %s=%u", st[i].pcTaskName, w);
+    }
+    printf("%s\n", text);
+    printf("RTOS heap free %u B (lowest %u B)%s\n", (unsigned)xPortGetFreeHeapSize(),
+           (unsigned)xPortGetMinimumEverFreeHeapSize(), low ? "  WARNING: a task is low on stack" : "");
 }
 
 static void can_task(void *params) {
@@ -1115,9 +905,10 @@ static void can_task(void *params) {
 
     TickType_t next_stats = xTaskGetTickCount();
     TickType_t next_telem = next_stats;
+    TickType_t next_strip_tx = next_stats;
     for (;;) {
         can_frame_t rx;
-        while (mcp2515_read_message(&rx)) {
+        for (int n = 0; n < 4 && mcp2515_read_message(&rx); n++) {   // bounded: never hog the core
             can_frames_rx++;
             if (rx.id == LP_CAN_ID && rx.dlc == LP_CAN_DLC) {
                 xQueueOverwrite(pos_mailbox, &rx);
@@ -1129,22 +920,64 @@ static void can_task(void *params) {
             next_telem = xTaskGetTickCount() + pdMS_TO_TICKS(TELEM_PERIOD_MS);
             send_telemetry();
         }
+        // Strip result / progress from "ctrl": one frame per STRIP_TX_GAP_MS, so the
+        // Pico (reads every 10 ms, 2 receive buffers) never loses one.
+        can_frame_t tx;
+        if (can_ok && (int32_t)(xTaskGetTickCount() - next_strip_tx) >= 0 &&
+            xQueueReceive(can_tx_queue, &tx, 0) == pdTRUE) {
+            if (!mcp2515_send_message(&tx) && tx.id == STRIP_CAN_ID) {   // progress: quiet
+                printf("CAN TX 0x%03X failed (no ACK: is the Pico on the bus?)\n",
+                       (unsigned)tx.id);
+            }
+            next_strip_tx = xTaskGetTickCount() + pdMS_TO_TICKS(STRIP_TX_GAP_MS);
+        }
         if ((int32_t)(xTaskGetTickCount() - next_stats) >= 0) {
-            // REC (0x1D) = receive error counter: >0 means bits arrive but are garbled.
+            // REC / TEC = receive / transmit error counters (> 0 = garbled bits: wiring).
+            // EFLG: 0x20 bus-off, 0x10 TX passive, 0x08 RX passive, 0xC0 RX overflow
+            // (frames lost because they were read too late = a code problem).
             can_rec = mcp2515_read_register(0x1D);
+            can_tec = mcp2515_read_register(0x1C);
+            can_eflg = mcp2515_read_register(0x2D);
             can_mode = mcp2515_read_register(MCP2515_CANSTAT) & MCP2515_MODE_MASK;
             next_stats += pdMS_TO_TICKS(1000);
+            if (can_eflg & 0xC0) {
+                mcp2515_modify_register(0x2D, 0xC0, 0x00);
+                printf("CAN RX overflow: frames from the Pico were lost (read too late)\n");
+            }
+            {
+                static uint8_t last_err = 0;
+                static uint32_t last_fail = 0;
+                uint8_t err = can_eflg & 0x3F;
+                if (err != last_err || can_tx_fail != last_fail) {   // only when it changes
+                    printf("CAN health: TEC=%u REC=%u EFLG=0x%02X%s  telemetry not sent: %lu\n",
+                           can_tec, can_rec, can_eflg, (can_eflg & 0x20) ? " BUS-OFF" : "",
+                           (unsigned long)can_tx_fail);
+                    last_err = err;
+                    last_fail = can_tx_fail;
+                }
+            }
+            static int report_s = 0;
+            if (++report_s >= RTOS_REPORT_S) {
+                report_s = 0;
+                rtos_report();
+            }
+            // Reset by a power glitch (config mode): set it up again.
+            if (can_mode != MCP2515_MODE_NORMAL) {
+                printf("MCP2515 not in normal mode (mode 0x%02X: reset by a power glitch?) "
+                       "-> setting it up again\n", can_mode);
+                mcp2515_init();
+                can_ok = mcp2515_set_bitrate_500kbps_8mhz() &&
+                         mcp2515_set_mode(MCP2515_MODE_NORMAL);
+                can_mode = mcp2515_read_register(MCP2515_CANSTAT) & MCP2515_MODE_MASK;
+                printf(can_ok ? "MCP2515 ready again (500 kbps, normal mode)\n"
+                              : "MCP2515 still not responding. Check its power and wiring.\n");
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(CAN_POLL_MS));
     }
 }
 
-/* ===========================================================================
- * "ctrl" task (core 0): the program itself.
- *   startup -> forever { wait for START / button A / tone -> drive the route }
- * Gets positions only from pos_mailbox and commands only from cmd_queue (never
- * touches the MCP2515). It never returns (FreeRTOS tasks must not return).
- * ========================================================================= */
+/* --- "ctrl" task: wait for a start, then run the route or the strip measurement --- */
 
 /* ----- Telemetry: "ctrl" keeps the master copy and publishes it ----- */
 static telemetry_t tm;
@@ -1196,36 +1029,51 @@ static void build_route(route_t r, float x, float y) {
     }
 }
 
-/* Wait until something starts a run and return the route it asks for:
- *   button A or dashboard START -> FULL, tone A -> BARN, tone B -> WP1.
- * Meanwhile print (and send) what the camera sees, to check the heading. */
+/* Wait for button A / START / tone / MEASURE STRIP and return what to do. */
 static route_t wait_for_start(void) {
     motors_set_speeds(0, 0);
     tm.running = false;
     tm.v_cmd = 0;
     tm_mode(ZM_WAITING);
-    printf("Waiting for START: button A, the dashboard, or a tone "
-           "(A 1000 Hz = barn, B 1600 Hz = waypoint 1)\n");
+    if (tones_armed) {
+        printf("Waiting: tones ON (hold A 1000 Hz 3 s = barn, B 1600 Hz = waypoint 1), "
+               "START / button A = route again, MEASURE STRIP, STOP = tones off\n");
+    } else {
+        printf("Waiting for START: button A (%s) or dashboard START. MEASURE STRIP works "
+               "any time. Tones are OFF until started.\n",
+               BUTTON_A_STARTS_STRIP ? "strip measurement" : "route");
+    }
 
     can_frame_t rx;
     absolute_time_t next_status = make_timeout_time_ms(1000);
     for (;;) {
         if (button_a_is_pressed()) {
             printf("Button A\n");
+            if (BUTTON_A_STARTS_STRIP) return ROUTE_STRIP;
+            tones_armed = true;
             return ROUTE_FULL;
         }
         zumo_cmd_t c;
         if (xQueueReceive(cmd_queue, &c, 0) == pdTRUE) {
             printf("%s received\n", CMD_NAME[c]);
-            if (c == CMD_START)  return ROUTE_FULL;
-            if (c == CMD_TONE_A) return ROUTE_BARN;
-            if (c == CMD_TONE_B) return ROUTE_WP1;
-            // CMD_STOP: already stopped
+            if (c == CMD_START) {
+                tones_armed = true;
+                return ROUTE_FULL;
+            }
+            if (c == CMD_STRIP) return ROUTE_STRIP;
+            if (c == CMD_STOP) {
+                tones_armed = false;                     // already stopped: tones off
+                printf("Tones OFF until button A / START\n");
+            } else if (tones_armed) {                    // only queued when armed anyway
+                return c == CMD_TONE_A ? ROUTE_BARN : ROUTE_WP1;
+            }
         }
         // Once per second: show we are alive and how many frames came in.
         if (time_reached(next_status)) {
-            printf("Waiting for START... CAN frames received: %lu  REC=%u  mode=0x%02X\n",
-                   (unsigned long)can_frames_rx, can_rec, can_mode);
+            printf("Waiting for START... CAN frames received: %lu  REC=%u TEC=%u EFLG=0x%02X  "
+                   "mode=0x%02X  telemetry not sent: %lu\n",
+                   (unsigned long)can_frames_rx, can_rec, can_tec, can_eflg, can_mode,
+                   (unsigned long)can_tx_fail);
             next_status = make_timeout_time_ms(1000);
         }
         // Block up to 20 ms for a position (button and commands are checked between).
@@ -1255,6 +1103,484 @@ static void end_run(bool finished) {
     yellow_led(finished ? 1 : 0);
 }
 
+/* --- Strip measurement --- */
+typedef enum {
+    STRIP_PH_IDLE = 0,      // not measuring
+    STRIP_PH_REFERENCE,     // standing still, reading the reference
+    STRIP_PH_DRIVING,       // driving, looking for the edge
+    STRIP_PH_CONFIRMING,    // edge candidate: distance frozen, confirming
+    STRIP_PH_DONE,          // stopped, result sent
+    STRIP_PH_CORNER         // at a corner: positioning + 90 deg turn
+} strip_phase_t;
+
+enum { STRIP_OK = 0, STRIP_TIMEOUT = 1, STRIP_NO_STRIP = 2, STRIP_ABORTED = 3 };
+static const char *const STRIP_STATUS_NAME[] = { "OK", "TIMEOUT", "NO_STRIP", "ABORTED" };
+
+#define STRIP_MS_SINCE(t) ((uint32_t)(absolute_time_diff_us((t), get_absolute_time()) / 1000))
+
+/* Distance driven [m] since encoders_reset(), each wheel and their mean. */
+static float enc_dist(float *dl, float *dr) {
+    int32_t l, r;
+    encoders_get_counts(&l, &r);
+    *dl = (float)(ENC_LEFT_SIGN * l) / ENC_COUNTS_PER_M;
+    *dr = (float)(ENC_RIGHT_SIGN * r) / ENC_COUNTS_PER_M;
+    return 0.5f * (*dl + *dr);
+}
+
+/* Each wheel's travel [m] since the counts l0 / r0. */
+static void enc_delta(int32_t l0, int32_t r0, float *dl, float *dr) {
+    int32_t l, r;
+    encoders_get_counts(&l, &r);
+    *dl = (float)(ENC_LEFT_SIGN * (l - l0)) / ENC_COUNTS_PER_M;
+    *dr = (float)(ENC_RIGHT_SIGN * (r - r0)) / ENC_COUNTS_PER_M;
+}
+
+static void put_u16(uint8_t *d, uint32_t v) {
+    if (v > 0xFFFF) v = 0xFFFF;
+    d[0] = (uint8_t)(v >> 8);
+    d[1] = (uint8_t)v;
+}
+
+/* Queue a strip frame for the "can" task (it sends them STRIP_TX_GAP_MS apart). */
+static void strip_send(uint32_t id, uint8_t seq, uint8_t b1, float dist_m, uint32_t ms,
+                       uint8_t mask, uint8_t b7) {
+    can_frame_t f = { .id = id, .dlc = 8, .data = { seq, b1, 0, 0, 0, 0, mask, b7 } };
+    put_u16(&f.data[2], (uint32_t)(dist_m > 0.0f ? dist_m * 10000.0f + 0.5f : 0.0f));
+    put_u16(&f.data[4], ms);
+    if (xQueueSend(can_tx_queue, &f, 0) != pdTRUE && id != STRIP_LIVE_CAN_ID) {
+        printf("STRIP: CAN TX queue full, frame 0x%03X dropped\n", (unsigned)id);
+    }
+}
+
+/* Stop the measurement? STOP / START / tone / button A (after release) -> yes;
+ * START and tones stay queued for wait_for_start(). */
+static bool strip_abort_requested(bool *button_armed, const char **why) {
+    zumo_cmd_t c;
+    if (xQueuePeek(cmd_queue, &c, 0) == pdTRUE) {
+        if (c == CMD_STRIP) {
+            xQueueReceive(cmd_queue, &c, 0);
+            printf("STRIP START ignored: already measuring\n");
+        } else {
+            if (c == CMD_STOP) xQueueReceive(cmd_queue, &c, 0);
+            *why = CMD_NAME[c];
+            return true;
+        }
+    }
+    bool pressed = button_a_is_pressed();
+    if (!pressed) {
+        *button_armed = true;
+    } else if (*button_armed) {
+        *why = "button A";
+        return true;
+    }
+    return false;
+}
+
+/* Average n readings of the 5 raw line sensors (robot standing still). */
+static void strip_read_reference(float ref[5], int n) {
+    float sum[5] = { 0 };
+    for (int k = 0; k < n; k++) {
+        line_sensors_read();
+        for (int i = 0; i < 5; i++) sum[i] += line_sensors[i];
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    for (int i = 0; i < 5; i++) ref[i] = sum[i] / (float)n;
+}
+
+/* One side: drive straight from here until the strip's end (see "Strip measurement").
+ * Returns the status; *d_out = distance to the edge (frozen at the first sample past
+ * it), *ms_out = time, *mask_out = sensors that saw the edge. ref[] follows the
+ * gradient and is left with the strip colour near the edge. */
+static int strip_side(uint8_t seq, int side, float speed, float max_m, absolute_time_t deadline,
+                      float ref[5], bool *button_armed, const char **why,
+                      float *d_out, uint32_t *ms_out, uint8_t *mask_out) {
+    encoders_reset();
+    absolute_time_t t0 = get_absolute_time();
+    float d_prev = 0.0f, d = 0.0f;
+    float side_m[5] = { 0 };                     // distance each sensor jumped alone
+    bool cand = false;                           // edge candidate (distance frozen)
+    int confirm = 0;
+    float stall_ref = 0.0f;
+    absolute_time_t stall_t = t0;
+    absolute_time_t next_log = t0, next_live = t0;
+    *d_out = 0.0f;
+    *ms_out = 0;
+    *mask_out = 0;
+
+    for (;;) {
+        line_sensors_read();                     // ~1 ms, then the encoders right after
+        float dl, dr;
+        d = enc_dist(&dl, &dr);
+        uint32_t ms = STRIP_MS_SINCE(t0);
+        float ds = d - d_prev;
+        d_prev = d;
+
+        /* Which sensors jumped away from their reference? */
+        uint8_t mask = 0;
+        int n_jump = 0;
+        for (int i = 0; i < 5; i++) {
+            float thr = fmaxf((float)STRIP_JUMP_ABS, STRIP_JUMP_REL * ref[i]);
+            if (fabsf((float)line_sensors[i] - ref[i]) > thr) {
+                mask |= (uint8_t)(1u << i);
+                n_jump++;
+            }
+        }
+
+        if (!cand) {
+            if (n_jump >= STRIP_EXIT_SENSORS) {
+                /* First sample past the edge: FREEZE the distance now. */
+                cand = true;
+                confirm = 0;
+                *d_out = d;
+                *ms_out = ms;
+                *mask_out = mask;
+                printf("STRIP edge? side %d d=%.1f mm  ir %u %u %u %u %u  mask 0x%02X\n",
+                       side, d * 1000.0f, line_sensors[0], line_sensors[1], line_sensors[2],
+                       line_sensors[3], line_sensors[4], mask);
+            } else {
+                /* Follow the gradient: each sensor that did not jump moves its
+                 * reference toward its reading, in proportion to the distance driven. */
+                float a = clamp_f(fabsf(ds) / STRIP_BASE_TAU_M, 0.0f, 1.0f);
+                for (int i = 0; i < 5; i++) {
+                    if (mask & (1u << i)) {
+                        side_m[i] += fabsf(ds);
+                        if (side_m[i] > STRIP_SIDE_RELEARN_M) {   // side edge, not the end
+                            printf("STRIP sensor %d off the strip on its own (side edge?): "
+                                   "new reference %u (was %.0f)\n", i + 1, line_sensors[i], ref[i]);
+                            ref[i] = line_sensors[i];
+                            side_m[i] = 0.0f;
+                        }
+                    } else {
+                        side_m[i] = 0.0f;
+                        ref[i] += a * ((float)line_sensors[i] - ref[i]);
+                    }
+                }
+            }
+        } else if (n_jump >= (STRIP_EXIT_SENSORS > 1 ? STRIP_EXIT_SENSORS - 1 : 1)) {
+            *mask_out |= mask;
+            if (++confirm >= STRIP_CONFIRM_SAMPLES) {
+                motors_set_speeds(0, 0);         // confirmed: brake now
+                return *d_out < STRIP_MIN_DIST_M ? STRIP_NO_STRIP : STRIP_OK;
+            }
+        } else {
+            printf("STRIP edge at %.1f mm was noise (only %d sensors on the next sample)\n",
+                   *d_out * 1000.0f, n_jump);
+            cand = false;
+        }
+
+        /* Safety limits. */
+        if (d >= max_m || time_reached(deadline)) {
+            motors_set_speeds(0, 0);
+            *d_out = d;
+            *ms_out = ms;
+            printf(d >= max_m ? "STRIP side %d: max distance reached without an edge\n"
+                              : "STRIP side %d: time limit reached without an edge\n", side);
+            return STRIP_TIMEOUT;
+        }
+        if (fabsf(d - stall_ref) >= STRIP_STALL_M) {
+            stall_ref = d;
+            stall_t = get_absolute_time();
+        } else if (ms > STRIP_RAMP_MS && STRIP_MS_SINCE(stall_t) > STRIP_STALL_MS) {
+            *why = "stalled (encoders not moving: battery? stuck? encoder cable?)";
+        }
+        if (*why != NULL || strip_abort_requested(button_armed, why)) {
+            motors_set_speeds(0, 0);
+            *d_out = d;
+            *ms_out = ms;
+            return STRIP_ABORTED;
+        }
+
+        /* Motors: speed ramp + keep both wheels' distances equal. */
+        float v = speed * (ms < STRIP_RAMP_MS ? 0.3f + 0.7f * ms / (float)STRIP_RAMP_MS : 1.0f);
+        float corr = clamp_f(STRIP_KP * (dl - dr) * ENC_COUNTS_PER_M,
+                             -(float)STRIP_CORR_MAX, (float)STRIP_CORR_MAX);
+        motors_set_speeds(clamp_i32((int32_t)(v * LEFT_GAIN - corr), -MOTOR_LIMIT, MOTOR_LIMIT),
+                          clamp_i32((int32_t)(v + corr), -MOTOR_LIMIT, MOTOR_LIMIT));
+        tm.v_cmd = (uint16_t)v;
+
+        /* Calibration log + live progress. */
+        if (time_reached(next_log)) {
+            next_log = make_timeout_time_ms(STRIP_LOG_MS);
+            printf("STRIP d=%6.1f mm L=%6.1f R=%6.1f  ir %4u %4u %4u %4u %4u  "
+                   "ref %4.0f %4.0f %4.0f %4.0f %4.0f\n",
+                   d * 1000.0f, dl * 1000.0f, dr * 1000.0f,
+                   line_sensors[0], line_sensors[1], line_sensors[2], line_sensors[3],
+                   line_sensors[4], ref[0], ref[1], ref[2], ref[3], ref[4]);
+        }
+        if (time_reached(next_live)) {
+            next_live = make_timeout_time_ms(STRIP_LIVE_MS);
+            strip_send(STRIP_LIVE_CAN_ID, seq, cand ? STRIP_PH_CONFIRMING : STRIP_PH_DRIVING,
+                       cand ? *d_out : d, ms, mask, (uint8_t)side);
+            tm_publish();
+        }
+        vTaskDelay(pdMS_TO_TICKS(STRIP_LOOP_MS));
+    }
+}
+
+/* Drive straight dist_m (> 0 forward, < 0 backward) slowly, by the encoders.
+ * false = aborted (STOP / button A / command). */
+static bool strip_move(float dist_m, bool *button_armed, const char **why) {
+    bool ok = true;
+    if (fabsf(dist_m) >= 0.002f) {
+        int32_t l0, r0;
+        encoders_get_counts(&l0, &r0);
+        float sgn = dist_m > 0.0f ? 1.0f : -1.0f;
+        absolute_time_t limit = make_timeout_time_ms(3000);
+        for (;;) {
+            float dl, dr;
+            enc_delta(l0, r0, &dl, &dr);
+            if (sgn * 0.5f * (dl + dr) >= fabsf(dist_m) - 0.002f) break;
+            if (time_reached(limit)) {
+                printf("STRIP corner: move not finished in 3 s (stuck?)\n");
+                break;
+            }
+            if (strip_abort_requested(button_armed, why)) {
+                ok = false;
+                break;
+            }
+            float corr = clamp_f(STRIP_KP * (dl - dr) * ENC_COUNTS_PER_M,
+                                 -(float)STRIP_CORR_MAX, (float)STRIP_CORR_MAX);
+            float v = sgn * STRIP_MOVE_SPEED;
+            motors_set_speeds((int32_t)(v * LEFT_GAIN - corr), (int32_t)(v + corr));
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
+    motors_set_speeds(0, 0);
+    vTaskDelay(pdMS_TO_TICKS(STRIP_CORNER_SETTLE_MS));
+    return ok;
+}
+
+/* Rotate in place by deg (> 0 = left / counter-clockwise), by the encoders.
+ * false = aborted. */
+static bool strip_turn(float deg, bool *button_armed, const char **why) {
+    int32_t l0, r0;
+    encoders_get_counts(&l0, &r0);
+    float sgn = deg > 0.0f ? 1.0f : -1.0f;
+    float target = fabsf(deg) / 90.0f * STRIP_TURN90_M;     // each track's travel
+    absolute_time_t limit = make_timeout_time_ms(4000);
+    bool ok = true;
+    for (;;) {
+        float dl, dr;
+        enc_delta(l0, r0, &dl, &dr);
+        if (sgn * 0.5f * (dr - dl) >= target) break;
+        if (time_reached(limit)) {
+            printf("STRIP corner: turn not finished in 4 s (stuck?)\n");
+            break;
+        }
+        if (strip_abort_requested(button_armed, why)) {
+            ok = false;
+            break;
+        }
+        motors_set_speeds((int32_t)(-sgn * STRIP_TURN_SPEED), (int32_t)(sgn * STRIP_TURN_SPEED));
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    motors_set_speeds(0, 0);
+    vTaskDelay(pdMS_TO_TICKS(STRIP_CORNER_SETTLE_MS));
+    return ok;
+}
+
+/* Is the strip under the sensors? (fewer than STRIP_EXIT_SENSORS far from ref) */
+static bool strip_sees_strip(const float ref[5]) {
+    float now[5];
+    strip_read_reference(now, 5);
+    int n_jump = 0;
+    for (int i = 0; i < 5; i++) {
+        float thr = fmaxf((float)STRIP_JUMP_ABS, STRIP_JUMP_REL * ref[i]);
+        if (fabsf(now[i] - ref[i]) > thr) n_jump++;
+    }
+    printf("STRIP corner check: ir %4.0f %4.0f %4.0f %4.0f %4.0f -> %s\n",
+           now[0], now[1], now[2], now[3], now[4],
+           n_jump < STRIP_EXIT_SENSORS ? "strip" : "no strip");
+    return n_jump < STRIP_EXIT_SENSORS;
+}
+
+/* At the end of a side: put the turning centre in the middle of the corner square,
+ * turn 90 deg toward *turn_dir and check the sensors see the strip; if not, turn
+ * 180 deg and try the other side (and remember it). over_m = how far the sensors
+ * rolled past the edge after braking.
+ * Returns 1 = on the next side, 0 = no strip on either side, -1 = aborted. */
+static int strip_corner(int side, float over_m, const float ref[5], int *turn_dir,
+                        bool *button_armed, const char **why) {
+    float move = (STRIP_SENSOR_AHEAD_MM - 0.5f * STRIP_WIDTH_MM) / 1000.0f - over_m;
+    printf("STRIP corner %d: %s %.0f mm to centre the turn, turn %s\n", side,
+           move >= 0.0f ? "forward" : "back", fabsf(move) * 1000.0f,
+           *turn_dir > 0 ? "LEFT" : "RIGHT");
+    if (!strip_move(move, button_armed, why)) return -1;
+    if (!strip_turn(90.0f * (float)*turn_dir, button_armed, why)) return -1;
+    if (strip_sees_strip(ref)) return 1;
+    printf("STRIP corner %d: no strip on the %s, trying the other side\n", side,
+           *turn_dir > 0 ? "left" : "right");
+    if (!strip_turn(-180.0f * (float)*turn_dir, button_armed, why)) return -1;
+    if (strip_sees_strip(ref)) {
+        *turn_dir = -*turn_dir;                  // the square turns this way
+        return 1;
+    }
+    return 0;
+}
+
+static void strip_run(void) {
+    static uint8_t seq = 0;
+    static bool seq_init = false;
+    if (!seq_init) {            // random first seq: the Pico/dashboard must not take the
+        seq = (uint8_t)(time_us_32() ^ (time_us_32() >> 8));   // first one after a reset
+        seq_init = true;        // for a repeat of an old one
+    }
+    seq++;
+
+    /* ----- Settings: from the dashboard, 0 / missing = default ----- */
+    strip_req_t req = { 0, 0, 0 };
+    xQueueReceive(strip_req_mailbox, &req, 0);   // button A start: none -> defaults
+    float max_m = (req.max_mm ? req.max_mm : STRIP_MAX_DIST_MM) / 1000.0f;
+    uint32_t timeout_ms = (req.timeout_s ? req.timeout_s : STRIP_TIMEOUT_S) * 1000u;
+    float speed = (float)(req.speed ? req.speed : STRIP_SPEED);
+    speed = clamp_f(speed, STRIP_SPEED_MIN, STRIP_SPEED_MAX);
+
+    tm.run_id++;
+    tm.route = ROUTE_STRIP;
+    tm.target_wp = 0;
+    tm.reached = 0;
+    tm.last_reached = 0;
+    tm.done = false;
+    tm.running = true;
+    tm.v_cmd = 0;
+    tm.run_start = get_absolute_time();
+    tm_mode(ZM_STRIP);
+    route = ROUTE_STRIP;
+    printf("STRIP #%u START: %d sides, max %.0f mm per side, timeout %lu s, speed %.0f\n",
+           seq, STRIP_SIDES, max_m * 1000.0f, (unsigned long)(timeout_ms / 1000), speed);
+
+    bool button_armed = false;
+    const char *why = NULL;
+    int status = STRIP_ABORTED;
+    float side_d[STRIP_SIDES] = { 0 };
+    int sides = 0;                               // sides measured completely
+    float partial = 0.0f;                        // side 1 cut short (TIMEOUT / ABORTED)
+    uint8_t mask_last = 0;
+    int turn_dir = STRIP_TURN_DIR;
+
+    /* ----- LED signal (hands off) ----- */
+    strip_send(STRIP_LIVE_CAN_ID, seq, STRIP_PH_REFERENCE, 0.0f, 0, 0, 1);
+    for (int i = 0; i < STRIP_ARM_BLINKS * 2 && why == NULL; i++) {
+        yellow_led(i % 2 == 0);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        strip_abort_requested(&button_armed, &why);
+    }
+    yellow_led(1);                               // on while measuring
+    absolute_time_t t_start = get_absolute_time();
+    absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
+
+    /* ----- One side after the other, a corner turn between them ----- */
+    float ref[5];
+    for (int side = 1; side <= STRIP_SIDES && why == NULL; side++) {
+        strip_send(STRIP_LIVE_CAN_ID, seq, STRIP_PH_REFERENCE, 0.0f, 0, 0, (uint8_t)side);
+        strip_read_reference(ref, STRIP_REF_SAMPLES);
+        printf("STRIP REF side %d  %4.0f %4.0f %4.0f %4.0f %4.0f  (raw, higher = darker)\n",
+               side, ref[0], ref[1], ref[2], ref[3], ref[4]);
+
+        float d;
+        uint32_t ms;
+        uint8_t mask;
+        int st = strip_side(seq, side, speed, max_m, deadline, ref, &button_armed, &why,
+                            &d, &ms, &mask);
+        vTaskDelay(pdMS_TO_TICKS(300));          // let it roll out before measuring that
+        float dl, dr;
+        float d_end = enc_dist(&dl, &dr);
+        printf("STRIP side %d stopped at %.1f mm (%.1f mm past the frozen value, not counted), "
+               "L-R difference %.1f mm\n", side, d_end * 1000.0f, (d_end - d) * 1000.0f,
+               (dl - dr) * 1000.0f);
+
+        if (st == STRIP_ABORTED) {
+            if (sides == 0) partial = d;
+            status = STRIP_ABORTED;
+            break;
+        }
+        if (st == STRIP_TIMEOUT) {
+            if (sides == 0) partial = d;
+            status = STRIP_TIMEOUT;
+            break;
+        }
+        if (st == STRIP_NO_STRIP) {              // edge right at the start of this side
+            status = sides == 0 ? STRIP_NO_STRIP : STRIP_OK;
+            printf("STRIP side %d: edge right away -> %s\n", side,
+                   sides == 0 ? "not on the strip" : "no next side, finished");
+            break;
+        }
+
+        side_d[sides++] = d;
+        mask_last = mask;
+        status = STRIP_OK;
+        printf("STRIP SIDE %d: %.1f mm (%lu ms) mask 0x%02X\n", side, d * 1000.0f,
+               (unsigned long)ms, mask);
+        strip_send(STRIP_SIDE_CAN_ID, seq, (uint8_t)side, d, ms, mask, 0);
+        if (side == STRIP_SIDES) break;          // square complete
+
+        strip_send(STRIP_LIVE_CAN_ID, seq, STRIP_PH_CORNER, d, ms, mask, (uint8_t)side);
+        tm.v_cmd = 0;
+        tm_publish();
+        int c = strip_corner(side, d_end - d, ref, &turn_dir, &button_armed, &why);
+        if (c < 0) {
+            status = STRIP_ABORTED;
+            break;
+        }
+        if (c == 0) {
+            printf("STRIP corner %d: no strip on either side -> finished with %d sides\n",
+                   side, sides);
+            break;
+        }
+    }
+    motors_set_speeds(0, 0);
+    if (why != NULL) printf("STRIP aborted: %s\n", why);
+
+    /* ----- Result: total of the complete sides (or how far side 1 got) ----- */
+    float total = partial;
+    for (int i = 0; i < sides; i++) total += side_d[i];
+    uint32_t ms_total = STRIP_MS_SINCE(t_start);
+    printf("STRIP RESULT seq=%u status=%s distance=%.1f mm time=%lu ms mask=0x%02X sides=%d",
+           seq, STRIP_STATUS_NAME[status], total * 1000.0f, (unsigned long)ms_total,
+           mask_last, sides);
+    for (int i = 0; i < sides; i++) printf(" L%d=%.1f", i + 1, side_d[i] * 1000.0f);
+    printf("\n");
+    for (int i = 0; i < STRIP_RESULT_REPEATS; i++) {
+        strip_send(STRIP_CAN_ID, seq, (uint8_t)status, total, ms_total, mask_last, (uint8_t)sides);
+    }
+    strip_send(STRIP_LIVE_CAN_ID, seq, STRIP_PH_DONE, total, ms_total, mask_last, (uint8_t)sides);
+
+    tm.running = false;
+    tm.done = true;
+    tm.v_cmd = 0;
+    tm.run_end = get_absolute_time();
+    tm_mode(ZM_DONE);
+    yellow_led(0);
+}
+
+#if STRIP_MONITOR
+/* Motors off: print the encoder distance and the raw sensors (STRIP_MONITOR 1). */
+static void strip_monitor(void) {
+    printf("STRIP MONITOR: motors off. Push the Zumo exactly 1 m forward by hand:\n"
+           "  d must read +1000 mm (sign: ENC_*_SIGN, scale: ENC_COUNTS_PER_M).\n"
+           "  Then slide it over the end of the strip and look at the jump of 'ir'.\n"
+           "  Button A = encoders to 0.\n");
+    encoders_reset();
+    for (;;) {
+        if (button_a_is_pressed()) {
+            encoders_reset();
+            printf("encoders reset\n");
+            vTaskDelay(pdMS_TO_TICKS(300));
+        }
+        line_sensors_read();
+        int32_t l, r;
+        encoders_get_counts(&l, &r);
+        float dl, dr;
+        float d = enc_dist(&dl, &dr);
+        printf("MON d=%7.1f mm L=%7.1f R=%7.1f (counts %ld %ld)  ir %4u %4u %4u %4u %4u\n",
+               d * 1000.0f, dl * 1000.0f, dr * 1000.0f, (long)l, (long)r,
+               line_sensors[0], line_sensors[1], line_sensors[2], line_sensors[3],
+               line_sensors[4]);
+        vTaskDelay(pdMS_TO_TICKS(STRIP_MONITOR_MS));
+    }
+}
+#endif
+
 static void run_route(route_t r);
 
 static void control_task(void *params) {
@@ -1267,7 +1593,17 @@ static void control_task(void *params) {
 
     motors_init();
     motors_set_speeds(0, 0);   // make sure the robot is not moving
+    // Buzzer (GP7): never used here. Left floating it can hum quietly with
+    // electrical noise, so hold it low (silent).
+    gpio_init(7);
+    gpio_put(7, 0);
+    gpio_set_dir(7, GPIO_OUT);
+    encoders_init();          // GPIO IRQ on THIS core (0), like the rest of the control
     tm_publish();              // telemetry exists from the start (mode WAITING)
+
+#if STRIP_MONITOR
+    strip_monitor();           // never returns (no CAN needed)
+#endif
 
     /* Let the "can" task bring up the CAN controller and wait until it is done.
      * The program continues even if it failed, but it will never receive data. */
@@ -1276,25 +1612,14 @@ static void control_task(void *params) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-#if CALIBRATION_RUN
-    /* Test instead of the waypoints (see CALIBRATION_RUN). */
-    wait_for_start();
-    drain_rx();
-    printf("Started\n");
-#if CALIBRATION_RUN == 2
-    turn_test();
-#else
-    calibration_run();
-#endif
-    motors_set_speeds(0, 0);
-    yellow_led(1);
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));   // done: sleep, leave the core to the others
-    }
-#endif
-
     for (;;) {
-        run_route(wait_for_start());
+        route_t r = wait_for_start();
+        if (r == ROUTE_STRIP) {
+            strip_run();
+            printf("Strip measurement finished: MEASURE STRIP again, or START for the route\n");
+        } else {
+            run_route(r);
+        }
     }
 }
 
@@ -1377,6 +1702,8 @@ static void run_route(route_t r) {
             }
             if (c == CMD_START) {
                 printf("START received: already running\n");
+            } else if (c == CMD_STRIP) {
+                printf("STRIP START ignored: a route is running (send STOP first)\n");
             } else {
                 route_t nr = (c == CMD_TONE_A) ? ROUTE_BARN : ROUTE_WP1;
                 motors_set_speeds(0, 0);
@@ -1421,10 +1748,7 @@ static void run_route(route_t r) {
             float heading = heading_deg(&lp);
             tm_pose(x, y, heading);
 
-            /* --- Turn rate [deg/s] from this and the previous position ---
-             * Frames closer than 50 ms, or an exact repeat of the last pose within
-             * 300 ms (same camera image sent twice), would give a wrong rate of 0:
-             * keep the old rate and the old reference then. */
+            /* Turn rate from consecutive poses (skip frames < 50 ms apart or repeats). */
             {
                 absolute_time_t now = get_absolute_time();
                 float dt = prev_hdg_valid ? absolute_time_diff_us(prev_hdg_time, now) / 1e6f : 1.0f;
@@ -1486,9 +1810,7 @@ static void run_route(route_t r) {
             /* --- Adaptive lookahead distance --- */
             float Ld = lookahead_for_speed(v_cmd);
 
-            /* --- Smooth corners: switch to the next segment as soon as the end of
-             * this one is inside the lookahead circle, so L slides around the corner.
-             * (Never past a stop point, never backwards.) */
+            /* Smooth corner: move to the next segment once its end is inside Ld. */
             while (!is_stop_point(seg) &&
                    dist2d(x, y, path[seg + 1].x, path[seg + 1].y) < Ld) {
                 seg++;
@@ -1503,9 +1825,7 @@ static void run_route(route_t r) {
             float alpha;   // angle of L from the nose [deg]
             float kappa = pure_pursuit(x, y, heading, L, &alpha);
 
-            /* Angle to L as it will be after the latency: the heading grows by
-             * turn_rate * ROTATE_LATENCY_S, so alpha shrinks by the same amount.
-             * Used only while rotating in place (exit decision + rotation speed). */
+            /* Angle to L after the rotation latency (used only while rotating). */
             float alpha_pred = wrap_deg(alpha - turn_rate * ROTATE_LATENCY_S);
 
             /* --- Rotate in place or pursue? (with hysteresis) --- */
@@ -1516,9 +1836,7 @@ static void run_route(route_t r) {
                 mode = MODE_DRIVE;   // lined up after the latency (or already turning past L)
             }
 
-            /* Drive stall rescue: in DRIVE mode, if the robot moved less than
-             * DRIVE_STALL_M in DRIVE_STALL_MS, the curve is too tight for the tracks
-             * (inner track almost stopped) -> rotate in place instead. */
+            /* Drive stall: barely moving in DRIVE -> rotate in place instead. */
             if (mode == MODE_DRIVE) {
                 if (!drive_ref_valid) {
                     drive_ref_x = x;
@@ -1622,10 +1940,7 @@ static void run_route(route_t r) {
     printf("Run finished: send START, press A or play a tone to go again\n");
 }
 
-/* ===========================================================================
- * Main: start USB serial, create the queues and the tasks (each pinned to its
- * core, see "FreeRTOS layout" at the top), start the FreeRTOS scheduler.
- * ========================================================================= */
+/* --- Main: queues, tasks pinned to their cores, scheduler --- */
 int main(void) {
     stdio_init_all();
 
@@ -1633,9 +1948,12 @@ int main(void) {
     log_queue   = xQueueCreate(LOG_QUEUE_LEN, sizeof(log_line_t));
     cmd_queue   = xQueueCreate(CMD_QUEUE_LEN, sizeof(zumo_cmd_t));
     telem_mailbox = xQueueCreate(1, sizeof(telemetry_t));
+    strip_req_mailbox = xQueueCreate(1, sizeof(strip_req_t));
+    can_tx_queue = xQueueCreate(CAN_TX_QUEUE_LEN, sizeof(can_frame_t));
 
     BaseType_t ok = (pos_mailbox != NULL) && (log_queue != NULL) &&
-                    (cmd_queue != NULL) && (telem_mailbox != NULL);
+                    (cmd_queue != NULL) && (telem_mailbox != NULL) &&
+                    (strip_req_mailbox != NULL) && (can_tx_queue != NULL);
     ok = ok && xTaskCreateAffinitySet(log_task, "log", LOG_TASK_STACK, NULL,
                                       LOG_TASK_PRIORITY, CORE1, NULL) == pdPASS;
     ok = ok && xTaskCreateAffinitySet(can_task, "can", CAN_TASK_STACK, NULL,

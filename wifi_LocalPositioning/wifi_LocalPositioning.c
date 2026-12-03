@@ -17,7 +17,8 @@
  *
  *   camera --UDP 5000--> Pico --CAN 0x200 position, 0x201 tone, 0x210 command--> Zumo
  *   PC dashboard <--UDP 5001-- Pico <--CAN 0x203 pose, 0x204 state-- Zumo
- *   PC dashboard --UDP 5002 START/STOP--> Pico
+ *   PC dashboard --UDP 5002 START/STOP/STRIP--> Pico
+ *   PC dashboard <--UDP 5001-- Pico <--CAN 0x202 strip result, 0x205 strip progress-- Zumo
  *
  * Data between tasks goes through 1-slot queues ("mailboxes"), so no task
  * ever reads half-updated data from another one.
@@ -81,6 +82,20 @@ static const uint16_t TELEMETRY_PORT = 5000;
 //   D6 exit_mask (bit 0 = sensor 1 ... bit 4 = sensor 5)   D7 reserved
 #define STRIP_CAN_ID     0x202
 #define STRIP_CAN_DLC    8
+// The same seq again within STRIP_DUP_MS is a repeat; later it is a new measurement
+// (the Zumo's seq starts at a random value after a reset, but may still repeat).
+#define STRIP_DUP_MS     2000
+
+// CAN message FROM the Zumo: strip measurement progress, every 100 ms while measuring.
+//   D0 seq  D1 phase (1 reference, 2 driving, 3 edge being confirmed, 4 done)
+//   D2-D3 distance [0.1 mm] uint16 BE  D4-D5 time since the start [ms] uint16 BE
+//   D6 sensors over the jump threshold now (bit 0 = sensor 1)  D7 reserved
+// Forwarded as {"type":"strip_live","seq":..,"phase":..,"distance_01mm":..,"elapsed_ms":..,"mask":..}
+#define STRIP_LIVE_CAN_ID 0x205
+// CAN message FROM the Zumo: one side of the square finished (same layout as 0x202,
+// D1 = side number). Forwarded as {"type":"strip_side","seq":..,"side":..,...}.
+// 0x202 then carries the TOTAL distance and D7 = number of sides; 0x205 D7 = side.
+#define STRIP_SIDE_CAN_ID 0x206
 
 // Dashboard on the PC (tools/zumo_dashboard.py): UDP, one JSON line per datagram.
 //   {"type":"strip","seq":17,"status":0,"distance_01mm":12345,"duration_ms":850,"exit_mask":5}
@@ -104,7 +119,7 @@ static const uint16_t TELEMETRY_PORT = 5000;
 //                       D6 target waypoint  D7 mode
 //   0x204 state, DLC 8: D0-D1 commanded speed (uint16 BE)  D2-D3 run time [0.1 s]
 //                       D4 last waypoint reached  D5 waypoints reached  D6 route
-//                       D7 flags (bit0 running, bit1 position valid, bit2 finished,
+//                       D7 flags (bit0 running, bit1 position valid, bit2 finished, bit3 tones on,
 //                       bits 4-7 run number)
 #define POSE_CAN_ID      0x203
 #define STATE_CAN_ID     0x204
@@ -112,6 +127,10 @@ static const uint16_t TELEMETRY_PORT = 5000;
 // Commands FROM the dashboard TO the Zumo. The PC sends UDP to port 5002:
 //   {"dev":"zumo15","cmd":"start","id":7}  /  {...,"cmd":"stop","id":8}  -> CAN 0x210, DLC 2:
 //        D0 command (1 START, 2 STOP)  D1 id (the Zumo ignores a repeated id)
+//   {"dev":"zumo15","cmd":"strip","id":9,"max_mm":1400,"timeout_s":20,"speed":1200}
+//        -> CAN 0x210, DLC 8: D0 3 (STRIP START)  D1 id  D2-D3 max_mm (uint16 BE)
+//           D4 timeout_s  D5 speed / 100   (a missing field = 0 = the Zumo's default)
+//        Cancel a measurement with "stop" (same as for the route).
 //   {"cmd":"hello"}  -> only tells the Pico where the dashboard is: from then on
 //        everything for the dashboard goes straight to that PC (unicast) instead
 //        of broadcast, until no message came for DASH_ADDR_TIMEOUT_MS.
@@ -130,6 +149,7 @@ static const uint16_t TELEMETRY_PORT = 5000;
 #define CMD_CAN_REPEATS  3
 #define CMD_START        1
 #define CMD_STOP         2
+#define CMD_STRIP        3
 #define DASH_ADDR_TIMEOUT_MS 10000
 
 typedef struct {
@@ -145,6 +165,7 @@ typedef struct {
     uint16_t distance_01mm;
     uint16_t duration_ms;
     uint8_t  exit_mask;
+    uint8_t  sides;      // sides of the square measured
 } strip_msg_t;
 
 // Latest position from the camera: written by the UDP callback, taken by the
@@ -163,12 +184,40 @@ typedef struct {
 } zumo_telem_t;
 static QueueHandle_t telem_mailbox;
 
+// Strip measurement progress (0x205): written by the CAN task, taken by the
+// dashboard task (1 slot, newest wins).
+typedef struct {
+    uint8_t  seq;
+    uint8_t  phase;
+    uint16_t distance_01mm;
+    uint16_t elapsed_ms;
+    uint8_t  mask;
+    uint8_t  side;       // side of the square (1-4)
+} strip_live_t;
+static QueueHandle_t strip_live_mailbox;
+
 // Dashboard commands: written by the UDP callback, taken by the CAN task.
 typedef struct {
-    uint8_t cmd;        // CMD_START / CMD_STOP
-    uint8_t id;
+    uint8_t  cmd;        // CMD_START / CMD_STOP / CMD_STRIP
+    uint8_t  id;
+    uint16_t max_mm;     // CMD_STRIP settings (0 = the Zumo's default)
+    uint8_t  timeout_s;
+    uint8_t  speed_100;  // speed / 100
 } dash_cmd_t;
 static QueueHandle_t cmd_queue;
+
+// Camera feed statistics, counted by the UDP callback, sent and reset once a second
+// by the heartbeat: packets, packets with our marker, longest gap between packets.
+static volatile uint32_t cam_pkts = 0, cam_seen = 0, cam_gap_max_ms = 0;
+static volatile uint32_t cam_last_ms = 0;          // arrival of the last camera packet
+
+// CAN health, read once a second by the CAN task, sent in the heartbeat:
+// TEC / REC = MCP2515 transmit / receive error counters (> 0 = wiring / module),
+// eflg = error flags seen since the last heartbeat (0x20 bus-off, 0x10 TX passive,
+// 0x08 RX passive, 0xC0 receive overflow), ovr = seconds with a receive overflow
+// (frames lost because the CAN task did not read them in time = a CODE problem).
+static volatile uint8_t  can_tec = 0, can_rec = 0, can_eflg_acc = 0;
+static volatile uint32_t can_ovr = 0;
 
 // Shared status for the dashboard heartbeat (written by one task, read by another).
 static volatile bool     can_ok = false;       // MCP2515 started
@@ -226,10 +275,26 @@ static void on_udp_packet(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     	line[len] = '\0';
     	pbuf_free(p);
 
-    	printf("LP  %s\n", line);
     	static lp_data_t last = {0};        // keeps the last x/y when the marker is missing
     	last.valid = parse_lp_line(line, &last);
     	xQueueOverwrite(lp_mailbox, &last);
+
+    	// Camera feed statistics (sent in the heartbeat): packets, packets with our
+    	// marker, longest gap between packets. Shows whether holes come from the
+    	// camera/Wi-Fi (gap seen HERE) or from the CAN side (no gap here).
+    	static uint32_t next_print_ms = 0;
+    	uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    	if (cam_last_ms != 0 && now_ms - cam_last_ms > cam_gap_max_ms) cam_gap_max_ms = now_ms - cam_last_ms;
+    	cam_last_ms = now_ms;
+    	cam_pkts++;
+    	if (last.valid) cam_seen++;
+    	// One summary line per second (printing every packet here would hold up the
+    	// Wi-Fi stack whenever the USB serial is slow).
+    	if ((int32_t)(now_ms - next_print_ms) >= 0) {
+    	    next_print_ms = now_ms + 1000;
+    	    printf("LP  x=%.3f y=%.3f angle=%.1f valid=%d | %.100s\n",
+    	           last.x, last.y, last.angle, last.valid, line);
+    	}
 	}
 }
 
@@ -265,16 +330,33 @@ static void on_cmd_packet(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     if (c == NULL) return;
     while (*c == ' ' || *c == '"') c++;
     uint8_t cmd;
-    if (strncmp(c, "start", 5) == 0)     cmd = CMD_START;
-    else if (strncmp(c, "stop", 4) == 0) cmd = CMD_STOP;
+    if (strncmp(c, "start", 5) == 0)      cmd = CMD_START;
+    else if (strncmp(c, "stop", 4) == 0)  cmd = CMD_STOP;
+    else if (strncmp(c, "strip", 5) == 0) cmd = CMD_STRIP;
     else return;                                       // "hello": address only
 
     const char *i = json_value(buf, "id");
     uint8_t id = i ? (uint8_t)strtol(i, NULL, 10) : 0;
-    static dash_cmd_t last = { 0, 0 };
+    static dash_cmd_t last = { 0 };
     if (cmd == last.cmd && id == last.id) return;      // repeat of the same command
-    last = (dash_cmd_t){ cmd, id };
-    if (xQueueSend(cmd_queue, &last, 0) != pdTRUE) {
+    dash_cmd_t dc = { .cmd = cmd, .id = id };
+    if (cmd == CMD_STRIP) {                            // optional settings, 0 = default
+        const char *v;
+        if ((v = json_value(buf, "max_mm")) != NULL) {
+            long mm = strtol(v, NULL, 10);
+            dc.max_mm = (uint16_t)(mm < 0 ? 0 : mm > 65535 ? 65535 : mm);
+        }
+        if ((v = json_value(buf, "timeout_s")) != NULL) {
+            long s = strtol(v, NULL, 10);
+            dc.timeout_s = (uint8_t)(s < 0 ? 0 : s > 255 ? 255 : s);
+        }
+        if ((v = json_value(buf, "speed")) != NULL) {
+            long sp = strtol(v, NULL, 10) / 100;
+            dc.speed_100 = (uint8_t)(sp < 0 ? 0 : sp > 255 ? 255 : sp);
+        }
+    }
+    last = dc;
+    if (xQueueSend(cmd_queue, &dc, 0) != pdTRUE) {
         printf("Command queue full, dashboard command dropped\n");
     }
 }
@@ -380,7 +462,7 @@ static void receive_can_frames(void) {
     static zumo_telem_t zt;
     static bool have_pose = false;
     can_frame_t rx;
-    while (mcp2515_read_message(&rx)) {
+    for (int n = 0; n < 4 && mcp2515_read_message(&rx); n++) {   // bounded: never hog the core
         if (rx.id == POSE_CAN_ID && rx.dlc == 8) {
             memcpy(zt.pose, rx.data, 8);
             have_pose = true;
@@ -394,6 +476,42 @@ static void receive_can_frames(void) {
             }
             continue;
         }
+        if (rx.id == STRIP_LIVE_CAN_ID && rx.dlc == 8) {
+            static uint8_t last_phase = 0xFF, last_seq = 0;
+            strip_live_t lv = {
+                .seq = rx.data[0],
+                .phase = rx.data[1],
+                .distance_01mm = (uint16_t)((rx.data[2] << 8) | rx.data[3]),
+                .elapsed_ms = (uint16_t)((rx.data[4] << 8) | rx.data[5]),
+                .mask = rx.data[6],
+                .side = rx.data[7],
+            };
+            if (lv.phase != last_phase || lv.seq != last_seq) {   // log phase changes only
+                static const char *PH[] = { "idle", "reference", "driving", "edge?", "done",
+                                            "corner" };
+                printf("RX  strip #%u side %u progress: %s  %u.%u mm\n", lv.seq, lv.side,
+                       lv.phase < 6 ? PH[lv.phase] : "?", lv.distance_01mm / 10u,
+                       lv.distance_01mm % 10u);
+                last_phase = lv.phase;
+                last_seq = lv.seq;
+            }
+            xQueueOverwrite(strip_live_mailbox, &lv);
+            continue;
+        }
+        if (rx.id == STRIP_SIDE_CAN_ID && rx.dlc == 8) {
+            // One side of the square finished: straight to the dashboard (2 copies, the
+            // dashboard ignores the repeat).
+            unsigned dist = (unsigned)((rx.data[2] << 8) | rx.data[3]);
+            unsigned ms = (unsigned)((rx.data[4] << 8) | rx.data[5]);
+            printf("RX  strip #%u side %u: %u.%u mm  %u ms  mask=0x%02X\n", rx.data[0],
+                   rx.data[1], dist / 10u, dist % 10u, ms, rx.data[6]);
+            for (int i = 0; i < 2; i++) {
+                dash_printf("{" DEV_FIELD "\"type\":\"strip_side\",\"seq\":%u,\"side\":%u,"
+                            "\"distance_01mm\":%u,\"duration_ms\":%u,\"exit_mask\":%u}\n",
+                            rx.data[0], rx.data[1], dist, ms, rx.data[6]);
+            }
+            continue;
+        }
         if (rx.id != STRIP_CAN_ID || rx.dlc != STRIP_CAN_DLC) continue;
         strip_msg_t m = {
             .seq = rx.data[0],
@@ -401,9 +519,15 @@ static void receive_can_frames(void) {
             .distance_01mm = (uint16_t)((rx.data[2] << 8) | rx.data[3]),
             .duration_ms = (uint16_t)((rx.data[4] << 8) | rx.data[5]),
             .exit_mask = rx.data[6],
+            .sides = rx.data[7],
         };
-        if ((int)m.seq == last_strip_seq) continue;          // repeat of the same one
+        static uint32_t last_strip_ms = 0;
+        uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+        if ((int)m.seq == last_strip_seq && now_ms - last_strip_ms < STRIP_DUP_MS) {
+            continue;                                         // repeat of the same one
+        }
         last_strip_seq = m.seq;
+        last_strip_ms = now_ms;
         strips_rx++;
         printf("RX  strip seq=%u status=%u distance=%u.%u mm time=%u ms mask=0x%02X\n",
                m.seq, m.status, m.distance_01mm / 10u, m.distance_01mm % 10u,
@@ -424,9 +548,20 @@ static void forward_commands(void) {
         repeats_left = CMD_CAN_REPEATS;
     }
     can_frame_t frame = { .id = CMD_CAN_ID, .dlc = 2, .data = { cur.cmd, cur.id } };
+    if (cur.cmd == CMD_STRIP) {                      // + the measurement settings
+        frame.dlc = 8;
+        frame.data[2] = (uint8_t)(cur.max_mm >> 8);
+        frame.data[3] = (uint8_t)cur.max_mm;
+        frame.data[4] = cur.timeout_s;
+        frame.data[5] = cur.speed_100;
+    }
     bool ok = mcp2515_send_message(&frame);
     if (repeats_left == CMD_CAN_REPEATS) {           // report the first copy
-        const char *name = cur.cmd == CMD_START ? "start" : "stop";
+        const char *name = cur.cmd == CMD_START ? "start" : cur.cmd == CMD_STOP ? "stop" : "strip";
+        if (cur.cmd == CMD_STRIP) {
+            printf("CMD strip id=%u max=%u mm timeout=%u s speed=%u (0 = Zumo default)\n",
+                   cur.id, cur.max_mm, cur.timeout_s, cur.speed_100 * 100u);
+        }
         printf("CMD %s id=%u -> Zumo: %s\n", name, cur.id,
                ok ? "sent" : "FAILED (no ACK: is the Zumo on the bus?)");
         dash_printf("{" DEV_FIELD "\"type\":\"ack\",\"cmd\":\"%s\",\"id\":%u,\"can\":%d}\n",
@@ -453,6 +588,7 @@ static void can_task(void *params) {
 
     TickType_t last_wake = xTaskGetTickCount();
     TickType_t next_position = last_wake;
+    TickType_t next_check = last_wake + pdMS_TO_TICKS(1000);
     while (true) {
         receive_can_frames();
         update_tone();
@@ -466,6 +602,31 @@ static void can_task(void *params) {
                 send_lp_can_message(&pos);
             }
             next_position += pdMS_TO_TICKS(CAN_PERIOD_MS);
+        }
+
+        // Once a second: a power glitch (a wire re-plugged while running) resets the
+        // MCP2515 into config mode, where it neither sends nor receives. Set it up again.
+        if ((int32_t)(xTaskGetTickCount() - next_check) >= 0) {
+            next_check += pdMS_TO_TICKS(1000);
+            uint8_t eflg = mcp2515_read_register(0x2D);          // EFLG
+            can_tec = mcp2515_read_register(0x1C);               // TEC
+            can_rec = mcp2515_read_register(0x1D);               // REC
+            can_eflg_acc |= eflg;
+            if (eflg & 0xC0) {                                   // RX0OVR / RX1OVR
+                can_ovr++;
+                mcp2515_modify_register(0x2D, 0xC0, 0x00);       // clear them
+                printf("CAN RX overflow: frames from the Zumo were lost (read too late)\n");
+            }
+            uint8_t mode = mcp2515_read_register(MCP2515_CANSTAT) & MCP2515_MODE_MASK;
+            if (mode != MCP2515_MODE_NORMAL) {
+                printf("MCP2515 not in normal mode (mode 0x%02X: reset by a power glitch?) "
+                       "-> setting it up again\n", mode);
+                mcp2515_init();
+                can_ok = mcp2515_set_bitrate_500kbps_8mhz() &&
+                         mcp2515_set_mode(MCP2515_MODE_NORMAL);
+                printf(can_ok ? "MCP2515 ready again (500 kbps, normal mode)\n"
+                              : "MCP2515 still not responding. Check its power and wiring.\n");
+            }
         }
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10));
     }
@@ -612,6 +773,26 @@ static void dash_send_telemetry(struct udp_pcb *pcb, const zumo_telem_t *z) {
     dash_send(pcb, json);
 }
 
+/* RTOS health, printed every RTOS_REPORT_S: free stack of every task (words, the
+ * lowest it ever got) and free heap (now / lowest ever). */
+#define RTOS_REPORT_S          10
+#define RTOS_LOW_STACK_WORDS   64
+static void rtos_report(void) {
+    TaskStatus_t st[16];
+    UBaseType_t n = uxTaskGetSystemState(st, 16, NULL);
+    char text[200];
+    int len = snprintf(text, sizeof text, "RTOS free stack [words]:");
+    bool low = false;
+    for (UBaseType_t i = 0; i < n && len < (int)sizeof text - 20; i++) {
+        unsigned w = (unsigned)st[i].usStackHighWaterMark;
+        low |= w < RTOS_LOW_STACK_WORDS;
+        len += snprintf(text + len, sizeof text - len, " %s=%u", st[i].pcTaskName, w);
+    }
+    printf("%s\n", text);
+    printf("RTOS heap free %u B (lowest %u B)%s\n", (unsigned)xPortGetFreeHeapSize(),
+           (unsigned)xPortGetMinimumEverFreeHeapSize(), low ? "  WARNING: a task is low on stack" : "");
+}
+
 static void dash_task(void *params) {
     (void)params;
     while (!wifi_up) {                                // wait for the network
@@ -624,7 +805,7 @@ static void dash_task(void *params) {
     printf("Dashboard: sending to %s:%d (UDP) until the dashboard says hello\n",
            DASH_UDP_HOST[0] ? DASH_UDP_HOST : "255.255.255.255 (broadcast)", DASH_UDP_PORT);
 
-    char json[192];
+    char json[256];
     TickType_t next_heartbeat = xTaskGetTickCount();
     while (true) {
         // Zumo telemetry: forward the newest one (the Zumo sends 5 per second).
@@ -633,13 +814,23 @@ static void dash_task(void *params) {
             dash_send_telemetry(pcb, &z);
         }
 
+        // Strip measurement progress (the Zumo sends 10 per second while measuring).
+        strip_live_t lv;
+        if (xQueueReceive(strip_live_mailbox, &lv, 0) == pdTRUE && wifi_up) {
+            snprintf(json, sizeof json,
+                     "{" DEV_FIELD "\"type\":\"strip_live\",\"seq\":%u,\"phase\":%u,"
+                     "\"distance_01mm\":%u,\"elapsed_ms\":%u,\"mask\":%u,\"side\":%u}\n",
+                     lv.seq, lv.phase, lv.distance_01mm, lv.elapsed_ms, lv.mask, lv.side);
+            dash_send(pcb, json);
+        }
+
         // Wait for a strip measurement, up to DASH_POLL_MS.
         strip_msg_t m;
         if (xQueueReceive(strip_queue, &m, pdMS_TO_TICKS(DASH_POLL_MS)) == pdTRUE && wifi_up) {
             snprintf(json, sizeof json,
                      "{" DEV_FIELD "\"type\":\"strip\",\"seq\":%u,\"status\":%u,\"distance_01mm\":%u,"
-                     "\"duration_ms\":%u,\"exit_mask\":%u}\n",
-                     m.seq, m.status, m.distance_01mm, m.duration_ms, m.exit_mask);
+                     "\"duration_ms\":%u,\"exit_mask\":%u,\"sides\":%u}\n",
+                     m.seq, m.status, m.distance_01mm, m.duration_ms, m.exit_mask, m.sides);
             for (int i = 0; i < DASH_STRIP_REPEATS; i++) {
                 dash_send(pcb, json);
                 vTaskDelay(pdMS_TO_TICKS(DASH_REPEAT_MS));
@@ -656,13 +847,34 @@ static void dash_task(void *params) {
             ip4addr_ntoa_r(netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]), ip, sizeof ip);
             cyw43_arch_lwip_end();
             cyw43_wifi_get_rssi(&cyw43_state, &rssi);
+            // Camera feed in the last second: packets, packets with our marker, longest
+            // gap (including the time since the last packet, if none came since).
+            uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+            uint32_t pkts = cam_pkts, seen = cam_seen, gap = cam_gap_max_ms;
+            if (cam_last_ms != 0 && now_ms - cam_last_ms > gap) gap = now_ms - cam_last_ms;
+            if (cam_last_ms == 0) gap = 0;               // camera not heard yet
+            cam_pkts = cam_seen = cam_gap_max_ms = 0;
             snprintf(json, sizeof json,
                      "{" DEV_FIELD "\"type\":\"heartbeat\",\"ip\":\"%s\",\"rssi\":%ld,\"can_ok\":%d,"
-                     "\"zumo\":%lu,\"strips\":%lu,\"last_seq\":%d,\"uptime_s\":%lu}\n",
+                     "\"zumo\":%lu,\"strips\":%lu,\"last_seq\":%d,\"uptime_s\":%lu,"
+                     "\"cam\":%lu,\"cam_seen\":%lu,\"cam_gap\":%lu,"
+                     "\"tec\":%u,\"rec\":%u,\"eflg\":%u,\"ovr\":%lu}\n",
                      ip, (long)rssi, can_ok ? 1 : 0, (unsigned long)zumo_rx,
-                     (unsigned long)strips_rx, last_strip_seq,
-                     (unsigned long)(to_ms_since_boot(get_absolute_time()) / 1000));
+                     (unsigned long)strips_rx, last_strip_seq, (unsigned long)(now_ms / 1000),
+                     (unsigned long)pkts, (unsigned long)seen, (unsigned long)gap,
+                     can_tec, can_rec, can_eflg_acc, (unsigned long)can_ovr);
+            can_eflg_acc = 0;
             dash_send(pcb, json);
+            static int report_s = 0;
+            if (++report_s >= RTOS_REPORT_S) {
+                report_s = 0;
+                rtos_report();
+            }
+            if (gap > 400) {
+                printf("CAMERA: %lu packets in the last second (%lu with marker %d), "
+                       "longest gap %lu ms\n", (unsigned long)pkts, (unsigned long)seen,
+                       ZUMO_MARKER_ID, (unsigned long)gap);
+            }
         }
     }
 }
@@ -677,6 +889,7 @@ int main(void) {
     strip_queue = xQueueCreate(4, sizeof(strip_msg_t));
     telem_mailbox = xQueueCreate(1, sizeof(zumo_telem_t));
     cmd_queue = xQueueCreate(4, sizeof(dash_cmd_t));
+    strip_live_mailbox = xQueueCreate(1, sizeof(strip_live_t));
 
     // Core 1: microphone (created already pinned, see tone_detector.c).
     tone_detector_start(TONE_TASK_PRIORITY);

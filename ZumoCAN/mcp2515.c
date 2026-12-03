@@ -8,6 +8,16 @@
 #include "hardware/gpio.h"
 #include "pico/stdlib.h"
 #include <stdio.h>
+#include "FreeRTOS.h"
+#include "task.h"
+
+/* Wait ~1 ms. Inside a FreeRTOS task sleep_ms() would keep the core busy and starve
+ * the other tasks pinned to it, so yield to the scheduler when it is running. */
+static void wait_1ms(void)
+{
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) vTaskDelay(pdMS_TO_TICKS(1));
+    else                                                    sleep_ms(1);
+}
 
 /* Chip select is active low and driven by software (not by the SPI peripheral),
  * so a whole multi-byte transaction stays inside one CS-low window. */
@@ -56,7 +66,7 @@ void mcp2515_reset(void) {
     cs_select();
     spi_write_blocking(MCP2515_SPI_PORT, &cmd, 1);
     cs_deselect();
-    sleep_ms(10);   // let the oscillator restart and the reset complete
+    for (int i = 0; i < 10; i++) wait_1ms();   // let the oscillator restart and the reset complete
 }
 
 /* READ: send [0x03, addr, dummy]; the register value is clocked out
@@ -112,7 +122,7 @@ bool mcp2515_set_mode(uint8_t mode)
         if ((status & MCP2515_MODE_MASK) == mode) {   // OPMOD == requested mode?
             return true;
         }
-        sleep_ms(1);
+        wait_1ms();                      // yields to other tasks under FreeRTOS
     } while (!time_reached(deadline));
     return false;
 }
@@ -172,7 +182,7 @@ bool mcp2515_send_message(const can_frame_t *frame) {
             return false;
         }
         timeout--;
-        sleep_ms(1);
+        wait_1ms();
     }
     mcp2515_modify_register(MCP2515_CANINTF, MCP2515_CANINTF_TX0IF, 0x00);  // clear "TX done" flag
     return true;
@@ -206,6 +216,9 @@ static void read_rx_buffer(uint8_t off, uint8_t flag, can_frame_t *frame) {
  * rollover, RXB1 only fills while RXB0 is full, so RXB0 holds the older frame. */
 bool mcp2515_read_message(can_frame_t *frame) {
     uint8_t intf = mcp2515_read_register(MCP2515_CANINTF);
+    /* 0xFF = MISO stuck high (chip unplugged / bad wire): not real frames. Without this
+     * check the caller's "while (read_message)" loop would never end. */
+    if (intf == 0xFF) return false;
     if (intf & MCP2515_CANINTF_RX0IF) {
         read_rx_buffer(0, MCP2515_CANINTF_RX0IF, frame);
         return true;

@@ -55,7 +55,7 @@ target_include_directories(freertos_config
 
 # Add executable. Default name is the project name, version 0.1
 
-add_executable(ZumoCAN ZumoCAN.c mcp2515.c freertos_hooks.c)
+add_executable(ZumoCAN ZumoCAN.c mcp2515.c encoders.c freertos_hooks.c)
 
 pico_set_program_name(ZumoCAN "ZumoCAN")
 pico_set_program_version(ZumoCAN "0.1")
