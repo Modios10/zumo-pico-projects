@@ -29,6 +29,8 @@
 #include "pico/stdlib.h"               // Pico SDK basics: stdio, time, GPIO
 #include <pololu_zumo_2040_robot.h>    // Zumo motors, buttons, LEDs
 #include "mcp2515.h"                   // CAN controller driver
+#include "FreeRTOS.h"                  // FreeRTOS kernel (config/FreeRTOSConfig.h)
+#include "task.h"                      // xTaskCreate, vTaskStartScheduler
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -705,11 +707,17 @@ static void calibration_run(void) {
 }
 
 /* ===========================================================================
- * Main
+ * Zumo task: the whole program (startup, wait for button A, RPP loop)
+ *
+ * FreeRTOS step 1: everything still runs in this ONE task, exactly as before,
+ * so the behaviour can be compared with the tuning runs. Splitting it into
+ * separate tasks (CAN receive, control, logging, ...) is the next step.
+ * It never returns (FreeRTOS tasks must not return).
  * ========================================================================= */
-int main(void) {
+static void zumo_task(void *params) {
+    (void)params;
+
     /* ----- Startup ----- */
-    stdio_init_all();
     sleep_ms(3000); // give the USB serial connection time to enumerate
     printf("\n--- Zumo: CAN position -> Regulated Pure Pursuit over %d waypoints ---\n", PATH_LEN);
 
@@ -1022,6 +1030,28 @@ int main(void) {
     printf("ALL %d WAYPOINTS REACHED\n", PATH_LEN);
     yellow_led(1);
     while (true) {
+        tight_loop_contents();
+    }
+}
+
+/* ===========================================================================
+ * Main: start USB serial, create the task(s), start the FreeRTOS scheduler
+ * ========================================================================= */
+#define ZUMO_TASK_STACK_WORDS  2048                  // 8 KB: printf with floats needs room
+#define ZUMO_TASK_PRIORITY     (tskIDLE_PRIORITY + 1)
+
+int main(void) {
+    stdio_init_all();
+
+    BaseType_t ok = xTaskCreate(zumo_task, "zumo", ZUMO_TASK_STACK_WORDS, NULL,
+                                ZUMO_TASK_PRIORITY, NULL);
+    if (ok != pdPASS) {
+        printf("Could not create the zumo task\n");
+    }
+
+    vTaskStartScheduler();   // never returns while FreeRTOS runs
+
+    while (true) {           // only reached if the scheduler could not start
         tight_loop_contents();
     }
 }
