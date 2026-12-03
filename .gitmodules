@@ -1,3 +1,6 @@
 [submodule "zumo-2040-robot"]
 	path = zumo-2040-robot
 	url = https://github.com/pololu/zumo-2040-robot.git
+[submodule "wifi_LocalPositioning/FreeRTOS-Kernel"]
+	path = wifi_LocalPositioning/FreeRTOS-Kernel
+	url = https://github.com/raspberrypi/FreeRTOS-Kernel.git

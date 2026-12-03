@@ -1,9 +1,17 @@
 #ifndef _LWIPOPTS_H
 #define _LWIPOPTS_H                                                                                                                                                                                                              
-// Minimal lwIP config for a polling, single-core, no-RTOS (NO_SYS) UDP listener.
-#define NO_SYS                  	1
+// lwIP config for FreeRTOS (pico_cyw43_arch_lwip_sys_freertos): lwIP runs in
+// its own "tcpip" task; we use the raw UDP API (callbacks), no sockets.
+#define NO_SYS                  	0
 #define LWIP_SOCKET             	0
-#define MEM_LIBC_MALLOC         	1
+#define MEM_LIBC_MALLOC         	0   // must be 0 when NO_SYS = 0
+#define TCPIP_THREAD_STACKSIZE      2048 // our UDP callback runs here (512-byte buffer + printf)
+#define DEFAULT_THREAD_STACKSIZE    1024
+#define DEFAULT_RAW_RECVMBOX_SIZE   8
+#define DEFAULT_UDP_RECVMBOX_SIZE   8
+#define TCPIP_MBOX_SIZE             8
+#define LWIP_TCPIP_CORE_LOCKING_INPUT 1
+#define LWIP_TIMEVAL_PRIVATE        0
 #define MEM_ALIGNMENT           	4
 #define MEM_SIZE                	4000
 #define MEMP_NUM_TCP_SEG        	32
