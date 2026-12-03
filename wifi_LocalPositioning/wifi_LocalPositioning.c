@@ -1,15 +1,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 /*
  * wifi_LocalPositioning.c - Pico 2 W: camera positions (Wi-Fi) + microphone
  * tones -> CAN bus -> Zumo. FreeRTOS SMP on both cores (same kernel and
  * configuration style as ZumoCAN):
  *
  *   core 1  "tone"  (highest prio)  mic -> filter -> Goertzel   (tone_detector.c)
- *   core 0  "can"                   owns the MCP2515: sends positions + tones
- *   core 0  "wifi"                  joins Wi-Fi, opens UDP port 5000, reconnects
- *   (SDK)   cyw43 + lwIP tasks      Wi-Fi driver; our UDP callback runs there
+ *   core 0  "can"                   owns the MCP2515: sends positions, tones and
+ *                                   dashboard commands; receives the Zumo telemetry
+ *   core 0  "wifi"                  joins Wi-Fi, opens UDP 5000 (camera) and
+ *                                   5002 (dashboard commands), reconnects
+ *   core 0  "dash"                  sends telemetry/heartbeat to the PC (UDP 5001)
+ *   (SDK)   cyw43 + lwIP tasks      Wi-Fi driver; our UDP callbacks run there
+ *
+ *   camera --UDP 5000--> Pico --CAN 0x200 position, 0x201 tone, 0x210 command--> Zumo
+ *   PC dashboard <--UDP 5001-- Pico <--CAN 0x203 pose, 0x204 state-- Zumo
+ *   PC dashboard --UDP 5002 START/STOP--> Pico
  *
  * Data between tasks goes through 1-slot queues ("mailboxes"), so no task
  * ever reads half-updated data from another one.
@@ -22,6 +30,7 @@
 #include "queue.h"
 #include "lwip/udp.h"
 #include "lwip/pbuf.h"
+#include "lwip/netif.h"                // netif_ip4_addr: our IP address
 #include "mcp2515.h"
 #include "tone_detector.h"
 
@@ -64,6 +73,65 @@ static const uint16_t TELEMETRY_PORT = 5000;
 // (one noisy 10 ms window must not end it and start a "new" event).
 #define TONE_RELEASE_MS  200
 
+// CAN message FROM the Zumo: grey-strip measurement (Zumo -> Pico -> dashboard).
+// Data layout, DLC = 8, big-endian:
+//   D0 seq (uint8, +1 per measurement; the Zumo may send each one 3 times)
+//   D1 status (0 OK, 1 TIMEOUT, 2 NO_STRIP, 3 ABORTED)
+//   D2-D3 distance [0.1 mm] uint16   D4-D5 duration [ms] uint16
+//   D6 exit_mask (bit 0 = sensor 1 ... bit 4 = sensor 5)   D7 reserved
+#define STRIP_CAN_ID     0x202
+#define STRIP_CAN_DLC    8
+
+// Dashboard on the PC (tools/zumo_dashboard.py): UDP, one JSON line per datagram.
+//   {"type":"strip","seq":17,"status":0,"distance_01mm":12345,"duration_ms":850,"exit_mask":5}
+//   {"type":"heartbeat","ip":"192.168.12.40","rssi":-55,"can_ok":1,"strips":0,"last_seq":-1,"uptime_s":42}
+// Sent to DASH_UDP_HOST, or to every device on the network (broadcast) when it
+// is empty, so the PC's IP (DHCP) does not have to be known. Set
+// DASH_UDP_HOST_VALUE in wifi_credentials.h to send to one PC only.
+#define DASH_UDP_PORT    5001
+#ifdef DASH_UDP_HOST_VALUE
+#define DASH_UDP_HOST    DASH_UDP_HOST_VALUE
+#else
+#define DASH_UDP_HOST    ""               // "" = broadcast 255.255.255.255
+#endif
+#define DASH_HEARTBEAT_MS  1000           // "Pico alive" message period
+#define DASH_STRIP_REPEATS 3              // each measurement sent 3 times (UDP can drop one)
+#define DASH_REPEAT_MS     100
+
+// Telemetry FROM the Zumo, every 200 ms (same layout in ZumoCAN.c), forwarded to
+// the dashboard as {"type":"zumo",...} with the raw integer values:
+//   0x203 pose,  DLC 8: D0-D1 x [mm]  D2-D3 y [mm]  D4-D5 heading [0.1 deg] (int16 BE)
+//                       D6 target waypoint  D7 mode
+//   0x204 state, DLC 8: D0-D1 commanded speed (uint16 BE)  D2-D3 run time [0.1 s]
+//                       D4 last waypoint reached  D5 waypoints reached  D6 route
+//                       D7 flags (bit0 running, bit1 position valid, bit2 finished,
+//                       bits 4-7 run number)
+#define POSE_CAN_ID      0x203
+#define STATE_CAN_ID     0x204
+
+// Commands FROM the dashboard TO the Zumo. The PC sends UDP to port 5002:
+//   {"dev":"zumo15","cmd":"start","id":7}  /  {...,"cmd":"stop","id":8}  -> CAN 0x210, DLC 2:
+//        D0 command (1 START, 2 STOP)  D1 id (the Zumo ignores a repeated id)
+//   {"cmd":"hello"}  -> only tells the Pico where the dashboard is: from then on
+//        everything for the dashboard goes straight to that PC (unicast) instead
+//        of broadcast, until no message came for DASH_ADDR_TIMEOUT_MS.
+// Each command goes on the bus CMD_CAN_REPEATS times (10 ms apart) and the
+// dashboard gets {"type":"ack","cmd":"start","id":7,"can":1} (can 0 = no ACK on CAN).
+// The "embedded" network is shared with other teams: every message to the
+// dashboard carries "dev":"zumo<marker>" so it can ignore other teams' devices,
+// and commands are only accepted when they carry the same "dev".
+#define STR_(x)          #x
+#define STR(x)           STR_(x)
+#define DASH_DEV         "zumo" STR(ZUMO_MARKER_ID)          // "zumo15"
+#define DEV_FIELD        "\"dev\":\"" DASH_DEV "\","         // first field of every message
+
+#define CMD_CAN_ID       0x210
+#define CMD_UDP_PORT     5002
+#define CMD_CAN_REPEATS  3
+#define CMD_START        1
+#define CMD_STOP         2
+#define DASH_ADDR_TIMEOUT_MS 10000
+
 typedef struct {
     float x;      // m
     float y;      // m
@@ -71,9 +139,52 @@ typedef struct {
     bool  valid;
 } lp_data_t;
 
+typedef struct {
+    uint8_t  seq;
+    uint8_t  status;
+    uint16_t distance_01mm;
+    uint16_t duration_ms;
+    uint8_t  exit_mask;
+} strip_msg_t;
+
 // Latest position from the camera: written by the UDP callback, taken by the
 // CAN task. A position is sent once, so an empty mailbox means "nothing new".
 static QueueHandle_t lp_mailbox;
+
+// New strip measurements from the Zumo: written by the CAN task, taken by the
+// dashboard task (a few slots, so two quick measurements are not lost).
+static QueueHandle_t strip_queue;
+
+// Zumo telemetry: the two raw frames, written by the CAN task when a pair is
+// complete, taken by the dashboard task (1 slot, newest wins).
+typedef struct {
+    uint8_t pose[8];    // 0x203
+    uint8_t state[8];   // 0x204
+} zumo_telem_t;
+static QueueHandle_t telem_mailbox;
+
+// Dashboard commands: written by the UDP callback, taken by the CAN task.
+typedef struct {
+    uint8_t cmd;        // CMD_START / CMD_STOP
+    uint8_t id;
+} dash_cmd_t;
+static QueueHandle_t cmd_queue;
+
+// Shared status for the dashboard heartbeat (written by one task, read by another).
+static volatile bool     can_ok = false;       // MCP2515 started
+static volatile bool     wifi_up = false;      // joined the network, UDP ready
+static volatile uint32_t strips_rx = 0;        // new measurements received from the Zumo
+static volatile int      last_strip_seq = -1;  // -1 = none yet
+static volatile uint32_t zumo_rx = 0;          // telemetry pairs received from the Zumo
+
+// Where the dashboard is. Learned from its UDP messages (lwIP task); used by
+// dash_send() under the lwIP lock, so the address is never half-written.
+static struct udp_pcb   *dash_pcb = NULL;      // created by the dashboard task
+static ip_addr_t         dash_addr;
+static bool              dash_addr_known = false;
+static uint32_t          dash_addr_ms = 0;     // time of the last message from it
+
+static void dash_printf(const char *fmt, ...);
 
 // Finds `"key":` after `from` and returns a pointer to its value, or NULL.
 static const char *json_value(const char *from, const char *key) {
@@ -120,6 +231,52 @@ static void on_udp_packet(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     	last.valid = parse_lp_line(line, &last);
     	xQueueOverwrite(lp_mailbox, &last);
 	}
+}
+
+// Called by lwIP when the dashboard sends to UDP port 5002 (see "Commands FROM
+// the dashboard"). Remembers where the dashboard is and queues START/STOP for
+// the CAN task. The dashboard sends every command 3 times: only the first counts.
+static void on_cmd_packet(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                          const ip_addr_t *addr, u16_t port) {
+    (void)arg;
+    (void)pcb;
+    (void)port;
+    if (p == NULL) return;
+    char buf[128];
+    u16_t len = pbuf_copy_partial(p, buf, sizeof buf - 1, 0);
+    buf[len] = '\0';
+    pbuf_free(p);
+
+    // Only our dashboard: the message must name this device ("dev":"zumo15").
+    const char *dev = json_value(buf, "dev");
+    if (dev == NULL) return;
+    while (*dev == ' ' || *dev == '"') dev++;
+    if (strncmp(dev, DASH_DEV "\"", strlen(DASH_DEV) + 1) != 0) return;
+
+    // We run in the lwIP task, which holds the lwIP lock: dash_send() reads these
+    // under the same lock.
+    bool first = !dash_addr_known || !ip_addr_cmp(&dash_addr, addr);
+    ip_addr_copy(dash_addr, *addr);
+    dash_addr_known = true;
+    dash_addr_ms = to_ms_since_boot(get_absolute_time());
+    if (first) printf("Dashboard found at %s: sending to it directly\n", ipaddr_ntoa(addr));
+
+    const char *c = json_value(buf, "cmd");
+    if (c == NULL) return;
+    while (*c == ' ' || *c == '"') c++;
+    uint8_t cmd;
+    if (strncmp(c, "start", 5) == 0)     cmd = CMD_START;
+    else if (strncmp(c, "stop", 4) == 0) cmd = CMD_STOP;
+    else return;                                       // "hello": address only
+
+    const char *i = json_value(buf, "id");
+    uint8_t id = i ? (uint8_t)strtol(i, NULL, 10) : 0;
+    static dash_cmd_t last = { 0, 0 };
+    if (cmd == last.cmd && id == last.id) return;      // repeat of the same command
+    last = (dash_cmd_t){ cmd, id };
+    if (xQueueSend(cmd_queue, &last, 0) != pdTRUE) {
+        printf("Command queue full, dashboard command dropped\n");
+    }
 }
 
 // Sends one position over CAN.
@@ -186,6 +343,8 @@ static void update_tone(void) {
         last_heard = get_absolute_time();
         printf("TONE %s confirmed\n", TONE_NAME[sent]);
         send_tone_can_message(sent, event, strength);
+        dash_printf("{" DEV_FIELD "\"type\":\"tone\",\"tone\":%d,\"event\":%u,\"strength\":%u}\n",
+                    (int)sent, event, strength);
         next_repeat = make_timeout_time_ms(TONE_REPEAT_MS);
     } else if (sent != TONE_NONE) {
         if (now == sent) last_heard = get_absolute_time();
@@ -194,6 +353,7 @@ static void update_tone(void) {
             printf("TONE %s ended\n", TONE_NAME[sent]);
             sent = TONE_NONE;
             send_tone_can_message(TONE_NONE, event, 0);
+            dash_printf("{" DEV_FIELD "\"type\":\"tone\",\"tone\":0,\"event\":%u,\"strength\":0}\n", event);
         } else if (time_reached(next_repeat)) {
             send_tone_can_message(sent, event, strength);
             next_repeat = make_timeout_time_ms(TONE_REPEAT_MS);
@@ -212,8 +372,72 @@ static void update_tone(void) {
 #define WIFI_TASK_STACK      2048
 #define CORE0                (1u << 0)
 
+// Reads what the Zumo sent:
+//   0x203 + 0x204 telemetry -> telem_mailbox (when the pair is complete)
+//   0x202 strip measurement -> strip_queue once per new seq (the Zumo repeats each one)
+// Other IDs are ignored.
+static void receive_can_frames(void) {
+    static zumo_telem_t zt;
+    static bool have_pose = false;
+    can_frame_t rx;
+    while (mcp2515_read_message(&rx)) {
+        if (rx.id == POSE_CAN_ID && rx.dlc == 8) {
+            memcpy(zt.pose, rx.data, 8);
+            have_pose = true;
+            continue;
+        }
+        if (rx.id == STATE_CAN_ID && rx.dlc == 8) {
+            memcpy(zt.state, rx.data, 8);         // the Zumo sends it right after the pose
+            if (have_pose) {
+                zumo_rx++;
+                xQueueOverwrite(telem_mailbox, &zt);
+            }
+            continue;
+        }
+        if (rx.id != STRIP_CAN_ID || rx.dlc != STRIP_CAN_DLC) continue;
+        strip_msg_t m = {
+            .seq = rx.data[0],
+            .status = rx.data[1],
+            .distance_01mm = (uint16_t)((rx.data[2] << 8) | rx.data[3]),
+            .duration_ms = (uint16_t)((rx.data[4] << 8) | rx.data[5]),
+            .exit_mask = rx.data[6],
+        };
+        if ((int)m.seq == last_strip_seq) continue;          // repeat of the same one
+        last_strip_seq = m.seq;
+        strips_rx++;
+        printf("RX  strip seq=%u status=%u distance=%u.%u mm time=%u ms mask=0x%02X\n",
+               m.seq, m.status, m.distance_01mm / 10u, m.distance_01mm % 10u,
+               m.duration_ms, m.exit_mask);
+        if (xQueueSend(strip_queue, &m, 0) != pdTRUE) {
+            printf("strip queue full, measurement dropped\n");
+        }
+    }
+}
+
+// Puts dashboard commands on the bus: each one CMD_CAN_REPEATS times, one per
+// call (= 10 ms apart), and tells the dashboard whether the Zumo ACKed it.
+static void forward_commands(void) {
+    static dash_cmd_t cur;
+    static int repeats_left = 0;
+    if (repeats_left == 0) {
+        if (xQueueReceive(cmd_queue, &cur, 0) != pdTRUE) return;
+        repeats_left = CMD_CAN_REPEATS;
+    }
+    can_frame_t frame = { .id = CMD_CAN_ID, .dlc = 2, .data = { cur.cmd, cur.id } };
+    bool ok = mcp2515_send_message(&frame);
+    if (repeats_left == CMD_CAN_REPEATS) {           // report the first copy
+        const char *name = cur.cmd == CMD_START ? "start" : "stop";
+        printf("CMD %s id=%u -> Zumo: %s\n", name, cur.id,
+               ok ? "sent" : "FAILED (no ACK: is the Zumo on the bus?)");
+        dash_printf("{" DEV_FIELD "\"type\":\"ack\",\"cmd\":\"%s\",\"id\":%u,\"can\":%d}\n",
+                    name, cur.id, ok ? 1 : 0);
+    }
+    repeats_left--;
+}
+
 // CAN task (core 0): the ONLY task that uses the MCP2515, so the SPI bus needs
-// no mutex. Every 10 ms: forward new tones; every 100 ms: forward a new position.
+// no mutex. Every 10 ms: read frames from the Zumo, forward new tones and
+// dashboard commands; every 100 ms: forward a new position.
 static void can_task(void *params) {
     (void)params;
     vTaskDelay(pdMS_TO_TICKS(3000));   // give the USB serial connection time to enumerate
@@ -224,12 +448,15 @@ static void can_task(void *params) {
         printf("MCP2515 not responding. Check wiring.\n");
     } else {
         printf("MCP2515 ready (500 kbps, normal mode)\n");
+        can_ok = true;
     }
 
     TickType_t last_wake = xTaskGetTickCount();
     TickType_t next_position = last_wake;
     while (true) {
+        receive_can_frames();
         update_tone();
+        forward_commands();
 
         if ((int32_t)(xTaskGetTickCount() - next_position) >= 0) {
             // Only forward positions we actually received; stale data
@@ -242,6 +469,18 @@ static void can_task(void *params) {
         }
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(10));
     }
+}
+
+// Prints the network, the IP address the Pico got by DHCP and the signal level,
+// e.g. "Wi-Fi up: "embedded"  IP 192.168.12.40  RSSI -55 dBm".
+static void print_wifi_status(const char *what) {
+    char ip[16];
+    int32_t rssi = 0;
+    cyw43_arch_lwip_begin();
+    ip4addr_ntoa_r(netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]), ip, sizeof ip);
+    cyw43_arch_lwip_end();
+    cyw43_wifi_get_rssi(&cyw43_state, &rssi);
+    printf("%s: \"%s\"  IP %s  RSSI %ld dBm\n", what, WIFI_SSID, ip, (long)rssi);
 }
 
 // Wi-Fi task (core 0): starts the Wi-Fi chip, joins the network, opens the
@@ -267,11 +506,15 @@ static void wifi_task(void *params) {
     }
     cyw43_arch_enable_sta_mode();
 
-    while (cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD,
-                                              CYW43_AUTH_WPA2_AES_PSK, 30000) != 0) {
-        printf("Wi-Fi connect failed, retrying...\n");
+    printf("Wi-Fi: joining \"%s\"...\n", WIFI_SSID);
+    int err;
+    while ((err = cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD,
+                                                     CYW43_AUTH_WPA2_AES_PSK, 30000)) != 0) {
+        // PICO_ERROR_TIMEOUT (-2): network not found / no answer;
+        // PICO_ERROR_BADAUTH (-7): wrong password; PICO_ERROR_CONNECT_FAILED (-6): refused.
+        printf("Wi-Fi connect to \"%s\" failed (error %d), retrying...\n", WIFI_SSID, err);
     }
-    printf("Connected\n");
+    print_wifi_status("Connected");
 
     // Equivalent of Arduino's WiFi.noLowPowerMode(): without this, the
     // radio buffers broadcast packets until periodic wake-ups instead of
@@ -283,14 +526,143 @@ static void wifi_task(void *params) {
     struct udp_pcb *pcb = udp_new();
     udp_bind(pcb, IP_ADDR_ANY, TELEMETRY_PORT);
     udp_recv(pcb, on_udp_packet, NULL);
+    struct udp_pcb *cmd_pcb = udp_new();               // dashboard START/STOP
+    udp_bind(cmd_pcb, IP_ADDR_ANY, CMD_UDP_PORT);
+    udp_recv(cmd_pcb, on_cmd_packet, NULL);
     cyw43_arch_lwip_end();
+    printf("UDP: camera on port %u, dashboard commands on port %u\n",
+           TELEMETRY_PORT, CMD_UDP_PORT);
+    wifi_up = true;                       // the dashboard task may send now
 
+    uint32_t seconds = 0;
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         if (cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA) != CYW43_LINK_UP) {
+            wifi_up = false;
             printf("Wi-Fi link lost, reconnecting...\n");
-            cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD,
-                                               CYW43_AUTH_WPA2_AES_PSK, 30000);
+            if (cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD,
+                                                   CYW43_AUTH_WPA2_AES_PSK, 30000) == 0) {
+                print_wifi_status("Reconnected");
+                wifi_up = true;
+            }
+        } else if (++seconds % 5 == 0) {
+            print_wifi_status("Wi-Fi up");   // every 5 s, so the IP shows even if the
+        }                                     // serial monitor was opened late
+    }
+}
+
+/* ===========================================================================
+ * Dashboard task (core 0): sends to the PC dashboard over UDP port 5001
+ *   - the Zumo telemetry (position, speed, waypoint, mode) every 200 ms
+ *   - every new strip measurement from the Zumo (3 copies, 100 ms apart)
+ *   - a heartbeat every second, so the PC can see the Pico is alive
+ * Tones and command ACKs are sent right away by the CAN task (dash_printf).
+ * ========================================================================= */
+#define DASH_TASK_PRIORITY   (tskIDLE_PRIORITY + 1)
+#define DASH_TASK_STACK      1024                     // words (4 KB)
+#define DASH_POLL_MS         50                       // how often telemetry is checked
+
+// Sends one JSON line to the dashboard: straight to it once it said hello
+// (unicast), otherwise to DASH_UDP_HOST or to everyone (broadcast).
+static void dash_send(struct udp_pcb *pcb, const char *json) {
+    size_t len = strlen(json);
+    cyw43_arch_lwip_begin();                          // lwIP runs in its own task
+    ip_addr_t dst;
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (dash_addr_known && now - dash_addr_ms < DASH_ADDR_TIMEOUT_MS) {
+        ip_addr_copy(dst, dash_addr);
+    } else if (DASH_UDP_HOST[0] == '\0' || !ipaddr_aton(DASH_UDP_HOST, &dst)) {
+        ip_addr_copy(dst, *IP_ADDR_BROADCAST);        // 255.255.255.255
+    }
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)len, PBUF_RAM);
+    if (p != NULL) {
+        memcpy(p->payload, json, len);
+        udp_sendto(pcb, p, &dst, DASH_UDP_PORT);
+        pbuf_free(p);
+    }
+    cyw43_arch_lwip_end();
+}
+
+// printf-style dash_send, usable from any task (does nothing before Wi-Fi is up).
+static void dash_printf(const char *fmt, ...) {
+    if (!wifi_up || dash_pcb == NULL) return;
+    char json[192];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(json, sizeof json, fmt, ap);
+    va_end(ap);
+    dash_send(dash_pcb, json);
+}
+
+static int16_t be_i16(const uint8_t *d) {
+    return (int16_t)((d[0] << 8) | d[1]);
+}
+
+// One Zumo telemetry pair -> {"type":"zumo",...} (raw integers, see 0x203/0x204).
+static void dash_send_telemetry(struct udp_pcb *pcb, const zumo_telem_t *z) {
+    char json[224];
+    snprintf(json, sizeof json,
+             "{" DEV_FIELD "\"type\":\"zumo\",\"x_mm\":%d,\"y_mm\":%d,\"hdg10\":%d,\"wp\":%u,\"mode\":%u,"
+             "\"v\":%u,\"run_ds\":%u,\"last\":%u,\"reached\":%u,\"route\":%u,\"flags\":%u}\n",
+             be_i16(&z->pose[0]), be_i16(&z->pose[2]), be_i16(&z->pose[4]),
+             z->pose[6], z->pose[7],
+             (unsigned)((z->state[0] << 8) | z->state[1]),
+             (unsigned)((z->state[2] << 8) | z->state[3]),
+             z->state[4], z->state[5], z->state[6], z->state[7]);
+    dash_send(pcb, json);
+}
+
+static void dash_task(void *params) {
+    (void)params;
+    while (!wifi_up) {                                // wait for the network
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    cyw43_arch_lwip_begin();
+    struct udp_pcb *pcb = udp_new();
+    cyw43_arch_lwip_end();
+    dash_pcb = pcb;                                   // dash_printf() may use it now
+    printf("Dashboard: sending to %s:%d (UDP) until the dashboard says hello\n",
+           DASH_UDP_HOST[0] ? DASH_UDP_HOST : "255.255.255.255 (broadcast)", DASH_UDP_PORT);
+
+    char json[192];
+    TickType_t next_heartbeat = xTaskGetTickCount();
+    while (true) {
+        // Zumo telemetry: forward the newest one (the Zumo sends 5 per second).
+        zumo_telem_t z;
+        if (xQueueReceive(telem_mailbox, &z, 0) == pdTRUE && wifi_up) {
+            dash_send_telemetry(pcb, &z);
+        }
+
+        // Wait for a strip measurement, up to DASH_POLL_MS.
+        strip_msg_t m;
+        if (xQueueReceive(strip_queue, &m, pdMS_TO_TICKS(DASH_POLL_MS)) == pdTRUE && wifi_up) {
+            snprintf(json, sizeof json,
+                     "{" DEV_FIELD "\"type\":\"strip\",\"seq\":%u,\"status\":%u,\"distance_01mm\":%u,"
+                     "\"duration_ms\":%u,\"exit_mask\":%u}\n",
+                     m.seq, m.status, m.distance_01mm, m.duration_ms, m.exit_mask);
+            for (int i = 0; i < DASH_STRIP_REPEATS; i++) {
+                dash_send(pcb, json);
+                vTaskDelay(pdMS_TO_TICKS(DASH_REPEAT_MS));
+            }
+            printf("Dashboard: strip seq=%u sent\n", m.seq);
+        }
+
+        if ((int32_t)(xTaskGetTickCount() - next_heartbeat) >= 0) {
+            next_heartbeat = xTaskGetTickCount() + pdMS_TO_TICKS(DASH_HEARTBEAT_MS);
+            if (!wifi_up) continue;
+            char ip[16];
+            int32_t rssi = 0;
+            cyw43_arch_lwip_begin();
+            ip4addr_ntoa_r(netif_ip4_addr(&cyw43_state.netif[CYW43_ITF_STA]), ip, sizeof ip);
+            cyw43_arch_lwip_end();
+            cyw43_wifi_get_rssi(&cyw43_state, &rssi);
+            snprintf(json, sizeof json,
+                     "{" DEV_FIELD "\"type\":\"heartbeat\",\"ip\":\"%s\",\"rssi\":%ld,\"can_ok\":%d,"
+                     "\"zumo\":%lu,\"strips\":%lu,\"last_seq\":%d,\"uptime_s\":%lu}\n",
+                     ip, (long)rssi, can_ok ? 1 : 0, (unsigned long)zumo_rx,
+                     (unsigned long)strips_rx, last_strip_seq,
+                     (unsigned long)(to_ms_since_boot(get_absolute_time()) / 1000));
+            dash_send(pcb, json);
         }
     }
 }
@@ -302,15 +674,20 @@ int main(void) {
     stdio_init_all();
 
     lp_mailbox = xQueueCreate(1, sizeof(lp_data_t));
+    strip_queue = xQueueCreate(4, sizeof(strip_msg_t));
+    telem_mailbox = xQueueCreate(1, sizeof(zumo_telem_t));
+    cmd_queue = xQueueCreate(4, sizeof(dash_cmd_t));
 
     // Core 1: microphone (created already pinned, see tone_detector.c).
     tone_detector_start(TONE_TASK_PRIORITY);
 
-    // Core 0: CAN and Wi-Fi.
+    // Core 0: CAN, Wi-Fi and the dashboard sender.
     BaseType_t ok = xTaskCreateAffinitySet(can_task, "can", CAN_TASK_STACK, NULL,
                                            CAN_TASK_PRIORITY, CORE0, NULL);
     ok &= xTaskCreateAffinitySet(wifi_task, "wifi", WIFI_TASK_STACK, NULL,
                                  WIFI_TASK_PRIORITY, CORE0, NULL);
+    ok &= xTaskCreateAffinitySet(dash_task, "dash", DASH_TASK_STACK, NULL,
+                                 DASH_TASK_PRIORITY, CORE0, NULL);
     if (ok != pdPASS) {
         printf("Could not create the tasks\n");
     }

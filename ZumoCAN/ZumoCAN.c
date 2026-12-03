@@ -22,15 +22,109 @@
  *
  *   Sharp corners (> SHARP_CORNER_DEG, e.g. the 90 deg turns) are not cut: the Zumo
  *   stops on that waypoint, rotates in place toward the next segment and continues.
- *   After the last waypoint: stop, yellow LED on.
+ *   After the last waypoint: park at the barn, yellow LED on, wait for the next start.
+ *
+ * What starts / changes a run (see "Tones, commands and telemetry"):
+ *   button A or START on the PC dashboard -> the full route
+ *   tone A (1000 Hz, heard by the Pico)   -> straight to the barn and park
+ *   tone B (1600 Hz)                      -> straight to waypoint 1
+ *   STOP on the dashboard                 -> stop and wait
+ * Tones work at any time: while waiting, while driving or after finishing.
+ * The Zumo sends its position, speed, waypoint and mode on CAN 5 times a second;
+ * the Pico forwards them to the dashboard over Wi-Fi.
  */
 #include <stdio.h>                     // printf over USB serial
+#include <stdarg.h>                    // va_list for log_printf
 #include <math.h>                      // sqrtf, atan2f, fabsf, sinf, cosf
 #include "pico/stdlib.h"               // Pico SDK basics: stdio, time, GPIO
 #include <pololu_zumo_2040_robot.h>    // Zumo motors, buttons, LEDs
 #include "mcp2515.h"                   // CAN controller driver
 #include "FreeRTOS.h"                  // FreeRTOS kernel (config/FreeRTOSConfig.h)
-#include "task.h"                      // xTaskCreate, vTaskStartScheduler
+#include "task.h"                      // xTaskCreateAffinitySet, vTaskStartScheduler
+#include "queue.h"                     // mailbox + log queue between the tasks
+
+/* ===========================================================================
+ * FreeRTOS layout (SMP, both RP2040 cores)
+ *
+ *   core 0  "can"   prio 3  the ONLY task that touches the MCP2515 (no SPI mutex
+ *                           needed). Polls RX every 1 ms; position frames go to
+ *                           pos_mailbox (1 slot, newest wins), tones and dashboard
+ *                           commands go to cmd_queue. Every TELEM_PERIOD_MS it
+ *                           sends the telemetry (telem_mailbox) to the Pico.
+ *   core 0  "ctrl"  prio 2  START (button A / dashboard / tone), route, Regulated
+ *                           Pure Pursuit, motors. Blocks on pos_mailbox: one
+ *                           control step per position.
+ *   core 1  "log"   prio 1  prints the lines the other tasks queue. USB printf
+ *                           can block, so it is kept off the control core.
+ *
+ * CAN + control share core 0 (and later the encoder IRQ): no data crosses
+ * cores except the log text.
+ * ========================================================================= */
+#define CORE0                  (1u << 0)
+#define CORE1                  (1u << 1)
+#define CAN_TASK_PRIORITY      (tskIDLE_PRIORITY + 3)
+#define CTRL_TASK_PRIORITY     (tskIDLE_PRIORITY + 2)
+#define LOG_TASK_PRIORITY      (tskIDLE_PRIORITY + 1)
+#define CAN_TASK_STACK         1024    // words (4 KB)
+#define CTRL_TASK_STACK        2048    // words (8 KB): printf with floats needs room
+#define LOG_TASK_STACK         1024    // words (4 KB)
+#define CAN_POLL_MS            1       // how often "can" checks the MCP2515
+#define LOG_LINE_LEN           192     // longest log piece (the RPP line is ~150 chars)
+#define LOG_QUEUE_LEN          48      // lines buffered for the log task (48 x 192 B = 9 KB)
+
+static QueueHandle_t pos_mailbox;      // can_frame_t of the latest position frame (0x200)
+static QueueHandle_t log_queue;        // log_line_t, filled by log_printf()
+static QueueHandle_t cmd_queue;        // zumo_cmd_t: START/STOP from the dashboard, tones
+static QueueHandle_t telem_mailbox;    // telemetry_t (1 slot): ctrl -> can -> Pico -> PC
+#define CMD_QUEUE_LEN          4
+static TaskHandle_t  can_task_handle;  // "ctrl" notifies it when the CAN may be started
+
+/* Written by "can", read by "ctrl" for the status line while waiting. */
+static volatile bool     can_init_done = false;
+static volatile bool     can_ok = false;
+static volatile uint32_t can_frames_rx = 0;      // all frames received (any ID)
+static volatile uint8_t  can_rec = 0;            // MCP2515 receive error counter
+static volatile uint8_t  can_mode = 0;           // MCP2515 operating mode bits
+
+/* ---------------------------------------------------------------------------
+ * Logging: every printf() in this file becomes log_printf(), which formats the
+ * text and queues it (never blocks). The "log" task on core 1 prints it.
+ * If the queue is full the line is dropped and counted.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    char text[LOG_LINE_LEN];
+} log_line_t;
+
+static volatile uint32_t log_dropped = 0;
+
+static void log_task(void *params) {
+    (void)params;
+    uint32_t reported = 0;
+    log_line_t line;
+    for (;;) {
+        if (xQueueReceive(log_queue, &line, portMAX_DELAY) == pdTRUE) {
+            printf("%s", line.text);                 // the real printf (macro defined below)
+        }
+        if (log_dropped != reported) {
+            reported = log_dropped;
+            printf("\n[log] %lu lines dropped so far (queue full)\n", (unsigned long)reported);
+        }
+    }
+}
+
+static int log_printf(const char *fmt, ...) {
+    log_line_t line;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line.text, sizeof line.text, fmt, ap);
+    va_end(ap);
+    if (log_queue == NULL || xQueueSend(log_queue, &line, 0) != pdTRUE) {
+        log_dropped++;
+    }
+    return n;
+}
+
+#define printf log_printf                // from here on: printf = queue to the "log" task
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -48,6 +142,37 @@
 //   D6 marker id   D7 valid (1 = marker detected in this LPdata packet)
 #define LP_CAN_ID        0x200
 #define LP_CAN_DLC       8
+
+/* ---------------------------------------------------------------------------
+ * Tones, commands and telemetry (also in wifi_LocalPositioning.c: keep equal)
+ * ------------------------------------------------------------------------- */
+// FROM the Pico 2 W:
+//   0x201 tone,    DLC 4: D0 tone (0 none, 1 = A 1000 Hz, 2 = B 1600 Hz)
+//                         D1 event counter (+1 per NEW tone; the Pico repeats each
+//                         tone every 100 ms with the same counter)  D2-D3 strength
+//   0x210 command, DLC 2: D0 command (1 START, 2 STOP)  D1 id (new id = new command;
+//                         the Pico sends each one 3 times, repeats are ignored)
+// What they do:
+//   tone A        -> drive straight to the barn (last waypoint) and park
+//   tone B        -> drive straight to waypoint 1 and stop there
+//   START/button A-> the full route (waypoint 1 ... barn)
+//   STOP          -> stop the motors, wait for the next START or tone
+// TO the Pico 2 W (it forwards them over Wi-Fi to the PC dashboard), every
+// TELEM_PERIOD_MS, all int16/uint16 big-endian:
+//   0x203 pose,  DLC 8: D0-D1 x [mm]  D2-D3 y [mm]  D4-D5 heading [0.1 deg]
+//                       D6 target waypoint (1..15, 0 = none)  D7 mode (zumo_mode_t)
+//   0x204 state, DLC 8: D0-D1 commanded speed [motor units]  D2-D3 run time [0.1 s]
+//                       D4 last waypoint reached (0 = none)  D5 waypoints reached this run
+//                       D6 route (route_t)  D7 flags: bit0 running, bit1 position valid,
+//                       bit2 route finished, bits 4-7 run number (mod 16)
+#define TONE_CAN_ID      0x201
+#define CMD_CAN_ID       0x210
+#define POSE_CAN_ID      0x203
+#define STATE_CAN_ID     0x204
+#define TELEM_PERIOD_MS  200
+
+#define CAN_CMD_START    1
+#define CAN_CMD_STOP     2
 
 /* ---------------------------------------------------------------------------
  * Heading convention of the camera
@@ -209,24 +334,69 @@ typedef struct {
 } waypoint_t;
 
 /* The route: waypoints 1..14 (index 0 here = waypoint 1). */
+// The LAST waypoint is the barn: the tractor parks there precisely and turns to
+// BARN_CAMERA_ANGLE_DEG (see "Parking at the barn"), then rests.
 static const waypoint_t waypoints[] = {
     {-0.36f, 1.10f}, {-0.22f, 1.11f}, {-0.22f, 0.36f}, {-0.07f, 0.36f}, {-0.07f, 1.10f},
     { 0.07f, 1.10f}, { 0.07f, 0.42f}, { 0.22f, 0.42f}, { 0.22f, 1.11f}, { 0.36f, 1.10f},
-    { 0.36f, 0.23f}, { 0.28f, 0.15f}, {-0.28f, 0.15f}, {-0.36f, 0.23f}
+    { 0.36f, 0.23f}, { 0.28f, 0.15f}, {-0.28f, 0.15f}, {-0.36f, 0.23f}, {0.67f, -1.01f}
 };
 #define PATH_LEN ((int)(sizeof(waypoints) / sizeof(waypoints[0])))
 
-/* The path actually driven, built when the run starts:
- *     path[0] = where the robot is when A is pressed
- *     path[1] = waypoint 1, path[2] = waypoint 2, ... path[PATH_LEN] = waypoint 14
- * So the first segment drives from the start position TO waypoint 1 (it is not
- * skipped any more), and path index n is exactly "waypoint n" in the log.
+/* Which route the Zumo drives (chosen by what started it, see build_route()). */
+typedef enum {
+    ROUTE_FULL = 0,   // START / button A: start -> waypoint 1 -> ... -> barn
+    ROUTE_BARN = 1,   // tone A: straight to the barn (last waypoint)
+    ROUTE_WP1  = 2    // tone B: straight to waypoint 1
+} route_t;
+static const char *const ROUTE_NAME[] = { "FULL", "BARN", "WP1" };
+
+/* The path actually driven, built when a route starts:
+ *     path[0] = where the robot is when it starts
+ *     FULL: path[1] = waypoint 1, path[2] = waypoint 2, ... path[PATH_LEN] = the barn
+ *     BARN: path[1] = the barn        WP1: path[1] = waypoint 1
+ * path_wp[i] = the waypoint number of path[i] (0 = the start point), used in the
+ * log and the telemetry so "waypoint n" always means the same place.
  * Segment i goes from path[i] to path[i + 1]. */
 static waypoint_t path[PATH_LEN + 1];
+static int path_wp[PATH_LEN + 1];
 static int path_len = PATH_LEN + 1;
+static route_t route = ROUTE_FULL;
 #define LAST_SEG (path_len - 2)   // index of the last segment of the path
 
 typedef enum { MODE_TURN, MODE_DRIVE } drive_mode_t;
+
+/* Commands for "ctrl", from the dashboard (CAN 0x210) or a tone (CAN 0x201). */
+typedef enum { CMD_START, CMD_STOP, CMD_TONE_A, CMD_TONE_B } zumo_cmd_t;
+static const char *const CMD_NAME[] = { "START", "STOP", "TONE A (1000 Hz)", "TONE B (1600 Hz)" };
+
+/* What the robot is doing, sent in the telemetry (D7 of 0x203). */
+typedef enum {
+    ZM_WAITING = 0,      // waiting for START / button A / a tone
+    ZM_ROTATE,           // rotating in place toward the path
+    ZM_DRIVE,            // Regulated Pure Pursuit
+    ZM_STOPPED,          // stopped on a waypoint
+    ZM_MARKER_LOST,      // camera lost the marker -> stopped
+    ZM_NO_POSITION,      // no CAN position for CAN_TIMEOUT_MS -> stopped
+    ZM_PARKING,          // parking pulses at the barn
+    ZM_DONE              // route finished
+} zumo_mode_t;
+
+/* Everything the telemetry frames carry. "ctrl" owns the master copy (tm) and
+ * publishes it to telem_mailbox; "can" peeks at it and sends it. */
+typedef struct {
+    float    x, y, hdg;          // last valid pose [m, m, deg]
+    bool     pos_valid;          // camera currently sees the marker
+    uint8_t  mode;               // zumo_mode_t
+    uint8_t  target_wp;          // waypoint number driven to (0 = none)
+    uint8_t  last_reached;       // last waypoint number reached (0 = none)
+    uint8_t  reached;            // waypoints reached in this run
+    uint8_t  route;              // route_t
+    uint8_t  run_id;             // +1 per started run
+    uint16_t v_cmd;              // commanded forward speed [motor units]
+    bool     running, done;
+    absolute_time_t run_start, run_end;
+} telemetry_t;
 
 /* ===========================================================================
  * CAN helpers
@@ -519,18 +689,26 @@ static int32_t rotate_in_place(float err_deg, int32_t boost) {
  * Calibration run: drive straight, stop, print the values to tune
  * ========================================================================= */
 
-/* Throw away all frames waiting in the MCP2515 (they are old). */
+/* Throw away the position waiting in the mailbox (it is old). */
 static void drain_rx(void) {
-    can_frame_t rx;
-    while (mcp2515_read_message(&rx)) {}
+    xQueueReset(pos_mailbox);
 }
 
-/* Wait up to timeout_ms for the next VALID position frame. */
+/* A START/STOP/tone is waiting for "ctrl" (it is left in the queue). */
+static bool cmd_pending(void) {
+    zumo_cmd_t c;
+    return xQueuePeek(cmd_queue, &c, 0) == pdTRUE;
+}
+
+/* Wait up to timeout_ms for the next VALID position frame (blocks on the mailbox
+ * filled by the "can" task, so the core is free while waiting). */
 static bool wait_position(lp_data_t *out, uint32_t timeout_ms) {
     absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
     can_frame_t rx;
     while (!time_reached(deadline)) {
-        if (mcp2515_read_message(&rx) && rx.id == LP_CAN_ID && rx.dlc == LP_CAN_DLC) {
+        int64_t left_us = absolute_time_diff_us(get_absolute_time(), deadline);
+        TickType_t wait = pdMS_TO_TICKS(left_us > 0 ? left_us / 1000 + 1 : 0);
+        if (xQueueReceive(pos_mailbox, &rx, wait) == pdTRUE) {
             lp_data_t lp = decode_lp_frame(&rx);
             if (lp.valid) {
                 *out = lp;
@@ -707,72 +885,402 @@ static void calibration_run(void) {
 }
 
 /* ===========================================================================
- * Zumo task: the whole program (startup, wait for button A, RPP loop)
+ * Parking at the barn (the last waypoint)
  *
- * FreeRTOS step 1: everything still runs in this ONE task, exactly as before,
- * so the behaviour can be compared with the tuning runs. Splitting it into
- * separate tasks (CAN receive, control, logging, ...) is the next step.
- * It never returns (FreeRTOS tasks must not return).
+ * The path follower stops "close enough" and facing along the last leg. Here
+ * the tractor fixes that in SHORT PULSES, because the camera position arrives
+ * ~0.25 s late and the motors cannot turn slowly (continuous control overshoots):
+ *     stand still -> fresh averaged pose -> one short turn or drive pulse -> repeat
+ *   1. Position: turn to face the barn point (or back up if it is just behind),
+ *      then drive a pulse toward it, until closer than PARK_POS_TOL_M.
+ *   2. Heading: turn pulses until within PARK_HEADING_TOL_DEG of the barn angle.
+ *      Turning shifts the marker a little, so the position is re-checked after.
+ * Pulse length = error / rate, and the rate (deg/ms, m/ms) is LEARNED from what
+ * each pulse really did, so it adapts to battery level and floor grip.
  * ========================================================================= */
-static void zumo_task(void *params) {
+#define PARK_AT_END            1        // 0 = just stop at the last waypoint (old behaviour)
+#define BARN_CAMERA_ANGLE_DEG  93.0f    // final angle AS THE CAMERA REPORTS IT (raw angle)
+#define PARK_POS_TOL_M         0.015f   // position accepted when closer than this
+#define PARK_POS_RECHECK_M     0.03f    // after turning, redo the position only beyond this
+#define PARK_HEADING_TOL_DEG   2.0f     // final angle accepted within +- this
+#define PARK_AIM_TOL_DEG       10.0f    // face the point within this before a drive pulse
+#define PARK_BACKUP_DIST_M     0.05f    // point behind and closer than this -> back up
+#define PARK_TURN_SPEED        1800     // turn pulse power (TURN_MIN_SPEED 1650 just turns)
+#define PARK_DRIVE_SPEED       1400     // drive pulse power (V_MIN 1100 can stall)
+#define PARK_MIN_PULSE_MS      20
+#define PARK_MAX_TURN_MS       600
+#define PARK_MAX_DRIVE_MS      800
+#define PARK_SETTLE_MS         500      // stand still before measuring (camera latency)
+#define PARK_SAMPLES           3        // positions averaged per measurement
+#define PARK_MAX_STEPS         40       // give up after this many pulses (~1 s each)
+
+/* Camera angle -> controller heading (same formula as heading_deg()). */
+static float camera_to_heading(float camera_deg) {
+    return wrap_deg(HEADING_SIGN * camera_deg + HEADING_OFFSET_DEG);
+}
+
+/* Stand still, then average a few fresh positions. */
+static bool park_measure(float *x, float *y, float *hdg) {
+    vTaskDelay(pdMS_TO_TICKS(PARK_SETTLE_MS));
+    drain_rx();                                   // positions from while moving are old
+    float raw;
+    if (!average_pose(PARK_SAMPLES, x, y, &raw)) return false;
+    *hdg = camera_to_heading(raw);
+    return true;
+}
+
+/* New rate estimate from one pulse: what it really did / how long it lasted.
+ * Hardly moved -> the robot is stalling, so make the next pulse longer. */
+static float park_learn_rate(float rate, float achieved, float noise, uint32_t ms,
+                             float lo, float hi) {
+    if (achieved > noise) {
+        rate = 0.5f * rate + 0.5f * (achieved / (float)ms);
+    } else {
+        rate *= 0.6f;
+    }
+    return clamp_f(rate, lo, hi);
+}
+
+static void park_at(float tx, float ty, float target_hdg) {
+    printf("PARK: barn (%.3f, %.3f), heading %.1f (camera %.1f)\n",
+           tx, ty, target_hdg, BARN_CAMERA_ANGLE_DEG);
+
+    float turn_rate  = 0.10f;      // deg per ms   (~100 deg/s while turning in place)
+    float drive_rate = 0.00008f;   // m per ms     (~0.08 m/s for short pulses)
+    bool  pos_ok = false;
+    float x, y, h;
+    if (!park_measure(&x, &y, &h)) {
+        printf("PARK: no camera position -> stay here\n");
+        return;
+    }
+
+    for (int step = 1; step <= PARK_MAX_STEPS; step++) {
+        if (cmd_pending()) {                      // STOP / START / tone: let "ctrl" handle it
+            printf("PARK: interrupted by a command\n");
+            return;
+        }
+        float d = dist2d(x, y, tx, ty);
+        float hdg_err = wrap_deg(target_hdg - h);
+        if (pos_ok && d > PARK_POS_RECHECK_M) pos_ok = false;   // turning moved it too much
+        if (!pos_ok && d <= PARK_POS_TOL_M) pos_ok = true;
+        if (pos_ok && fabsf(hdg_err) <= PARK_HEADING_TOL_DEG) {
+            printf("PARK: DONE after %d pulses: %.1f cm from the barn, heading %.1f (err %.1f deg)\n",
+                   step - 1, d * 100.0f, h, hdg_err);
+            return;
+        }
+
+        /* Decide the pulse: turn by 'err' degrees, or drive 'd' metres (dir = +1/-1). */
+        float err;
+        int dir = 1;
+        bool turn;
+        if (!pos_ok) {
+            err = wrap_deg(RAD2DEG(atan2f(ty - y, tx - x)) - h);   // angle to the barn point
+            if (d < PARK_BACKUP_DIST_M && fabsf(err) > 90.0f) {
+                dir = -1;                                          // just behind: back up
+                err = wrap_deg(err + 180.0f);
+            }
+            turn = fabsf(err) > PARK_AIM_TOL_DEG;
+        } else {
+            err = hdg_err;
+            turn = true;
+        }
+
+        uint32_t ms;
+        if (turn) {
+            ms = (uint32_t)clamp_f(fabsf(err) / turn_rate, PARK_MIN_PULSE_MS, PARK_MAX_TURN_MS);
+            printf("PARK %2d: x=%.3f y=%.3f hdg=%.1f d=%.1fcm -> TURN %s %.1f deg (%lu ms)\n",
+                   step, x, y, h, d * 100.0f, err > 0 ? "LEFT" : "RIGHT", fabsf(err),
+                   (unsigned long)ms);
+            if (err > 0) motors_set_speeds(-PARK_TURN_SPEED, PARK_TURN_SPEED);
+            else         motors_set_speeds(PARK_TURN_SPEED, -PARK_TURN_SPEED);
+        } else {
+            ms = (uint32_t)clamp_f(d / drive_rate, PARK_MIN_PULSE_MS, PARK_MAX_DRIVE_MS);
+            printf("PARK %2d: x=%.3f y=%.3f hdg=%.1f d=%.1fcm -> %s %.1f cm (%lu ms)\n",
+                   step, x, y, h, d * 100.0f, dir > 0 ? "FORWARD" : "BACK", d * 100.0f,
+                   (unsigned long)ms);
+            motors_set_speeds((int32_t)(dir * PARK_DRIVE_SPEED * LEFT_GAIN), dir * PARK_DRIVE_SPEED);
+        }
+        vTaskDelay(pdMS_TO_TICKS(ms));
+        motors_set_speeds(0, 0);
+
+        /* Measure what the pulse did and learn the rate for the next one. */
+        float x0 = x, y0 = y, h0 = h;
+        if (!park_measure(&x, &y, &h)) {
+            printf("PARK: no camera position -> stay here\n");
+            return;
+        }
+        if (turn) {
+            float turned = wrap_deg(h - h0) * (err > 0 ? 1.0f : -1.0f);  // > 0 = right direction
+            turn_rate = park_learn_rate(turn_rate, turned, 1.0f, ms, 0.02f, 0.5f);
+        } else {
+            float hr = DEG2RAD(h0);                                       // progress along the nose
+            float moved = dir * ((x - x0) * cosf(hr) + (y - y0) * sinf(hr));
+            drive_rate = park_learn_rate(drive_rate, moved, 0.003f, ms, 0.00001f, 0.0003f);
+        }
+    }
+
+    printf("PARK: gave up after %d pulses: %.1f cm from the barn, heading err %.1f deg\n",
+           PARK_MAX_STEPS, dist2d(x, y, tx, ty) * 100.0f, wrap_deg(target_hdg - h));
+}
+
+/* ===========================================================================
+ * "can" task (core 0, highest priority): the only user of the MCP2515.
+ *
+ * Waits until "ctrl" says the start-up text is out, brings the controller up
+ * (500 kbps, normal mode), then every CAN_POLL_MS empties the receive buffers:
+ *   0x200 position -> pos_mailbox, overwriting an unread one (newest wins)
+ *   0x201 tone     -> CMD_TONE_A / CMD_TONE_B into cmd_queue, once per new tone
+ *   0x210 command  -> CMD_START / CMD_STOP into cmd_queue, once per new id
+ * Every TELEM_PERIOD_MS it sends the telemetry (0x203 + 0x204) to the Pico.
+ * Once a second it reads REC and the mode for the status line.
+ * (The MCP2515 INT pin, GP29, could wake this task instead of polling; it is
+ * not used yet because the encoders will need the GPIO IRQ callback.)
+ * ========================================================================= */
+static void queue_cmd(zumo_cmd_t c) {
+    if (xQueueSend(cmd_queue, &c, 0) != pdTRUE) {
+        printf("Command %s dropped (queue full)\n", CMD_NAME[c]);
+    }
+}
+
+/* Tone and command frames are repeated by the Pico: act only on a NEW event
+ * counter / id. A tone frame with tone 0 just says "the tone ended". */
+static void handle_tone_or_command(const can_frame_t *rx) {
+    static bool    tone_seen = false, cmd_seen = false;
+    static uint8_t tone_event, cmd_id;
+
+    if (rx->id == TONE_CAN_ID && rx->dlc >= 2) {
+        uint8_t tone = rx->data[0], event = rx->data[1];
+        if (tone_seen && event == tone_event) return;        // repeat / end of the same tone
+        if (tone != 1 && tone != 2) return;                   // "ended" or unknown
+        tone_seen = true;
+        tone_event = event;
+        queue_cmd(tone == 1 ? CMD_TONE_A : CMD_TONE_B);
+    } else if (rx->id == CMD_CAN_ID && rx->dlc >= 2) {
+        uint8_t cmd = rx->data[0], id = rx->data[1];
+        if (cmd_seen && id == cmd_id) return;                 // repeat of the same command
+        cmd_seen = true;
+        cmd_id = id;
+        if (cmd == CAN_CMD_START)     queue_cmd(CMD_START);
+        else if (cmd == CAN_CMD_STOP) queue_cmd(CMD_STOP);
+    }
+}
+
+static int16_t to_i16(float v) {
+    return (int16_t)clamp_f(roundf(v), -32768.0f, 32767.0f);
+}
+
+/* Sends the latest telemetry from "ctrl" as 0x203 (pose) + 0x204 (state).
+ * Nobody on the bus (no ACK) -> each send gives up after ~20 ms. */
+static void send_telemetry(void) {
+    telemetry_t t;
+    if (xQueuePeek(telem_mailbox, &t, 0) != pdTRUE) return;
+
+    int16_t x = to_i16(t.x * 1000.0f), y = to_i16(t.y * 1000.0f), h = to_i16(t.hdg * 10.0f);
+    can_frame_t pose = {
+        .id = POSE_CAN_ID, .dlc = 8,
+        .data = { (uint8_t)(x >> 8), (uint8_t)x, (uint8_t)(y >> 8), (uint8_t)y,
+                  (uint8_t)(h >> 8), (uint8_t)h, t.target_wp, t.mode }
+    };
+
+    uint32_t run_ds = 0;                         // run time [0.1 s]
+    if (t.run_id != 0) {
+        absolute_time_t end = t.running ? get_absolute_time() : t.run_end;
+        int64_t us = absolute_time_diff_us(t.run_start, end);
+        run_ds = us > 0 ? (uint32_t)(us / 100000) : 0;
+        if (run_ds > 0xFFFF) run_ds = 0xFFFF;
+    }
+    uint8_t flags = (t.running ? 0x01 : 0) | (t.pos_valid ? 0x02 : 0) | (t.done ? 0x04 : 0) |
+                    (uint8_t)((t.run_id & 0x0F) << 4);
+    can_frame_t state = {
+        .id = STATE_CAN_ID, .dlc = 8,
+        .data = { (uint8_t)(t.v_cmd >> 8), (uint8_t)t.v_cmd,
+                  (uint8_t)(run_ds >> 8), (uint8_t)run_ds,
+                  t.last_reached, t.reached, t.route, flags }
+    };
+
+    if (mcp2515_send_message(&pose)) {           // no ACK -> skip the second frame too
+        mcp2515_send_message(&state);
+    }
+}
+
+static void can_task(void *params) {
+    (void)params;
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);       // started by "ctrl"
+
+    mcp2515_init();
+    can_ok = mcp2515_set_bitrate_500kbps_8mhz() && mcp2515_set_mode(MCP2515_MODE_NORMAL);
+    printf(can_ok ? "MCP2515 ready (500 kbps, normal mode)\n"
+                  : "MCP2515 not responding. Check wiring.\n");
+    can_init_done = true;
+
+    TickType_t next_stats = xTaskGetTickCount();
+    TickType_t next_telem = next_stats;
+    for (;;) {
+        can_frame_t rx;
+        while (mcp2515_read_message(&rx)) {
+            can_frames_rx++;
+            if (rx.id == LP_CAN_ID && rx.dlc == LP_CAN_DLC) {
+                xQueueOverwrite(pos_mailbox, &rx);
+            } else {
+                handle_tone_or_command(&rx);
+            }
+        }
+        if (can_ok && (int32_t)(xTaskGetTickCount() - next_telem) >= 0) {
+            next_telem = xTaskGetTickCount() + pdMS_TO_TICKS(TELEM_PERIOD_MS);
+            send_telemetry();
+        }
+        if ((int32_t)(xTaskGetTickCount() - next_stats) >= 0) {
+            // REC (0x1D) = receive error counter: >0 means bits arrive but are garbled.
+            can_rec = mcp2515_read_register(0x1D);
+            can_mode = mcp2515_read_register(MCP2515_CANSTAT) & MCP2515_MODE_MASK;
+            next_stats += pdMS_TO_TICKS(1000);
+        }
+        vTaskDelay(pdMS_TO_TICKS(CAN_POLL_MS));
+    }
+}
+
+/* ===========================================================================
+ * "ctrl" task (core 0): the program itself.
+ *   startup -> forever { wait for START / button A / tone -> drive the route }
+ * Gets positions only from pos_mailbox and commands only from cmd_queue (never
+ * touches the MCP2515). It never returns (FreeRTOS tasks must not return).
+ * ========================================================================= */
+
+/* ----- Telemetry: "ctrl" keeps the master copy and publishes it ----- */
+static telemetry_t tm;
+
+static void tm_publish(void) {
+    xQueueOverwrite(telem_mailbox, &tm);
+}
+
+static void tm_mode(zumo_mode_t m) {
+    tm.mode = (uint8_t)m;
+    tm_publish();
+}
+
+static void tm_pose(float x, float y, float hdg) {
+    tm.x = x;
+    tm.y = y;
+    tm.hdg = hdg;
+    tm.pos_valid = true;
+}
+
+/* Build path[] for route r, starting at (x, y) = where the robot is now. */
+static void build_route(route_t r, float x, float y) {
+    route = r;
+    path[0].x = x;
+    path[0].y = y;
+    path_wp[0] = 0;
+    if (r == ROUTE_FULL) {
+        for (int i = 0; i < PATH_LEN; i++) {
+            path[i + 1] = waypoints[i];        // path[n] = waypoint n
+            path_wp[i + 1] = i + 1;
+        }
+        path_len = PATH_LEN + 1;
+    } else {
+        int n = (r == ROUTE_BARN) ? PATH_LEN : 1;   // barn = last waypoint
+        path[1] = waypoints[n - 1];
+        path_wp[1] = n;
+        path_len = 2;
+    }
+    tm.route = (uint8_t)r;
+    tm.target_wp = (uint8_t)path_wp[1];
+    tm_publish();
+
+    printf("ROUTE %s from (%.3f, %.3f) -> waypoint %d (%.3f, %.3f)\n",
+           ROUTE_NAME[r], x, y, path_wp[1], path[1].x, path[1].y);
+    /* Show which waypoints are stop points and which are taken smoothly. */
+    for (int i = 1; i < path_len - 1; i++) {
+        printf("WP%d corner %.0f deg -> %s\n", path_wp[i], corner_angle_deg(i),
+               is_stop_point(i - 1) ? "STOP + rotate" : "smooth");
+    }
+}
+
+/* Wait until something starts a run and return the route it asks for:
+ *   button A or dashboard START -> FULL, tone A -> BARN, tone B -> WP1.
+ * Meanwhile print (and send) what the camera sees, to check the heading. */
+static route_t wait_for_start(void) {
+    motors_set_speeds(0, 0);
+    tm.running = false;
+    tm.v_cmd = 0;
+    tm_mode(ZM_WAITING);
+    printf("Waiting for START: button A, the dashboard, or a tone "
+           "(A 1000 Hz = barn, B 1600 Hz = waypoint 1)\n");
+
+    can_frame_t rx;
+    absolute_time_t next_status = make_timeout_time_ms(1000);
+    for (;;) {
+        if (button_a_is_pressed()) {
+            printf("Button A\n");
+            return ROUTE_FULL;
+        }
+        zumo_cmd_t c;
+        if (xQueueReceive(cmd_queue, &c, 0) == pdTRUE) {
+            printf("%s received\n", CMD_NAME[c]);
+            if (c == CMD_START)  return ROUTE_FULL;
+            if (c == CMD_TONE_A) return ROUTE_BARN;
+            if (c == CMD_TONE_B) return ROUTE_WP1;
+            // CMD_STOP: already stopped
+        }
+        // Once per second: show we are alive and how many frames came in.
+        if (time_reached(next_status)) {
+            printf("Waiting for START... CAN frames received: %lu  REC=%u  mode=0x%02X\n",
+                   (unsigned long)can_frames_rx, can_rec, can_mode);
+            next_status = make_timeout_time_ms(1000);
+        }
+        // Block up to 20 ms for a position (button and commands are checked between).
+        if (xQueueReceive(pos_mailbox, &rx, pdMS_TO_TICKS(20)) != pdTRUE) continue;
+        lp_data_t lp = decode_lp_frame(&rx);
+        if (lp.valid) {
+            float bearing = RAD2DEG(atan2f(waypoints[0].y - lp.y, waypoints[0].x - lp.x));
+            printf("WAIT x=%.3f y=%.3f heading=%.1f (raw %.1f) bearing to WP0=%.1f\n",
+                   lp.x, lp.y, heading_deg(&lp), lp.angle, bearing);
+            tm_pose(lp.x, lp.y, heading_deg(&lp));
+        } else {
+            printf("WAIT marker %d not seen\n", lp.marker_id);
+            tm.pos_valid = false;
+        }
+        tm_publish();
+    }
+}
+
+/* The run is over (finished, or stopped by a command): stop and report it. */
+static void end_run(bool finished) {
+    motors_set_speeds(0, 0);
+    tm.running = false;
+    tm.done = finished;
+    tm.v_cmd = 0;
+    tm.run_end = get_absolute_time();
+    tm_mode(finished ? ZM_DONE : ZM_WAITING);
+    yellow_led(finished ? 1 : 0);
+}
+
+static void run_route(route_t r);
+
+static void control_task(void *params) {
     (void)params;
 
     /* ----- Startup ----- */
-    sleep_ms(3000); // give the USB serial connection time to enumerate
+    vTaskDelay(pdMS_TO_TICKS(3000)); // give the USB serial connection time to enumerate
     printf("\n--- Zumo: CAN position -> Regulated Pure Pursuit over %d waypoints ---\n", PATH_LEN);
+    printf("FreeRTOS: core 0 = can (prio 3) + ctrl (prio 2), core 1 = log (prio 1)\n");
 
     motors_init();
     motors_set_speeds(0, 0);   // make sure the robot is not moving
+    tm_publish();              // telemetry exists from the start (mode WAITING)
 
-    /* Bring up the CAN controller: SPI + reset, 500 kbps timing, then normal mode.
-     * The program continues even if this fails, but it will never receive data. */
-    mcp2515_init();
-    if (!mcp2515_set_bitrate_500kbps_8mhz() || !mcp2515_set_mode(MCP2515_MODE_NORMAL)) {
-        printf("MCP2515 not responding. Check wiring.\n");
-    } else {
-        printf("MCP2515 ready (500 kbps, normal mode)\n");
+    /* Let the "can" task bring up the CAN controller and wait until it is done.
+     * The program continues even if it failed, but it will never receive data. */
+    xTaskNotifyGive(can_task_handle);
+    while (!can_init_done) {
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-
-    /* ----- Wait for the user -----
-     * Meanwhile print what the camera sees, to check the heading convention. */
-    printf("Place the Zumo near the first waypoint and press button A\n");
-    can_frame_t rx;
-    uint32_t frames = 0;   // CAN frames received so far (any ID)
-    absolute_time_t next_status = make_timeout_time_ms(1000);
-    while (!button_a_is_pressed()) {
-        // Once per second: show we are alive and how many frames came in.
-        if (time_reached(next_status)) {
-            // REC (0x1D) = receive error counter: >0 means bits arrive but are garbled.
-            printf("Waiting for button A... CAN frames received: %lu  REC=%u  mode=0x%02X\n",
-                   (unsigned long)frames, mcp2515_read_register(0x1D),
-                   mcp2515_read_register(MCP2515_CANSTAT) & MCP2515_MODE_MASK);
-            next_status = make_timeout_time_ms(1000);
-        }
-        if (!mcp2515_read_message(&rx)) continue;
-        frames++;
-        if (rx.id != LP_CAN_ID || rx.dlc != LP_CAN_DLC) {
-            print_frame(&rx);
-            printf("| not a position frame, ignored\n");
-            continue;
-        }
-        {
-            lp_data_t lp = decode_lp_frame(&rx);
-            if (lp.valid) {
-                float bearing = RAD2DEG(atan2f(waypoints[0].y - lp.y, waypoints[0].x - lp.x));
-                printf("WAIT x=%.3f y=%.3f heading=%.1f (raw %.1f) bearing to WP0=%.1f\n",
-                       lp.x, lp.y, heading_deg(&lp), lp.angle, bearing);
-            } else {
-                printf("WAIT marker %d not seen\n", lp.marker_id);
-            }
-        }
-    }
-
-    // Throw away positions that queued up while we were waiting.
-    while (mcp2515_read_message(&rx)) {}
-    printf("Started\n");
 
 #if CALIBRATION_RUN
     /* Test instead of the waypoints (see CALIBRATION_RUN). */
+    wait_for_start();
+    drain_rx();
+    printf("Started\n");
 #if CALIBRATION_RUN == 2
     turn_test();
 #else
@@ -781,31 +1289,48 @@ static void zumo_task(void *params) {
     motors_set_speeds(0, 0);
     yellow_led(1);
     while (true) {
-        tight_loop_contents();
+        vTaskDelay(pdMS_TO_TICKS(1000));   // done: sleep, leave the core to the others
     }
 #endif
 
-    /* ----- Build the path: start position + waypoints 1..14 ----- */
+    for (;;) {
+        run_route(wait_for_start());
+    }
+}
+
+/* One run: drive route r with Regulated Pure Pursuit until it is finished or a
+ * STOP arrives. A tone during the run changes the route from where the robot is. */
+static void run_route(route_t r) {
+    // Throw away the position that waited while we were waiting.
+    drain_rx();
+    yellow_led(0);
+    tm.run_id++;
+    tm.reached = 0;
+    tm.last_reached = 0;
+    tm.done = false;
+    tm.running = true;
+    tm.run_start = get_absolute_time();
+    tm_mode(ZM_STOPPED);
+    printf("Started\n");
+
+    /* ----- Build the path from the start position ----- */
     {
         lp_data_t start;
+        float sx, sy;
         if (wait_position(&start, 2000)) {
-            path[0].x = start.x;               // segment 0 = start -> waypoint 1
-            path[0].y = start.y;
+            sx = start.x;
+            sy = start.y;
+            tm_pose(start.x, start.y, heading_deg(&start));
+        } else if (tm.pos_valid) {
+            sx = tm.x;                         // last position seen while waiting
+            sy = tm.y;
         } else {
-            path[0] = waypoints[0];            // no position yet: start segment has length 0
-            printf("No start position, assuming the robot is on waypoint 1\n");
+            int n = (r == ROUTE_BARN) ? PATH_LEN : 1;
+            sx = waypoints[n - 1].x;           // no position yet: start segment has length 0
+            sy = waypoints[n - 1].y;
+            printf("No start position, assuming the robot is on waypoint %d\n", n);
         }
-        for (int i = 0; i < PATH_LEN; i++) {
-            path[i + 1] = waypoints[i];        // path[n] = waypoint n
-        }
-        printf("Start (%.3f, %.3f) -> waypoint 1 (%.3f, %.3f)\n",
-               path[0].x, path[0].y, path[1].x, path[1].y);
-
-        /* Show which waypoints are stop points and which are taken smoothly. */
-        for (int i = 1; i < path_len - 1; i++) {
-            printf("WP%d corner %.0f deg -> %s\n", i, corner_angle_deg(i),
-                   is_stop_point(i - 1) ? "STOP + rotate" : "smooth");
-        }
+        build_route(r, sx, sy);
     }
 
     /* ----- Control state (kept between position updates) ----- */
@@ -839,9 +1364,43 @@ static void zumo_task(void *params) {
     bool drive_ref_valid = false;
 
     /* ----- Main loop: one control step per received position ----- */
+    can_frame_t rx;
     while (!done) {
-        // Only handle frames that are position messages (right ID and length).
-        if (mcp2515_read_message(&rx) && rx.id == LP_CAN_ID && rx.dlc == LP_CAN_DLC) {
+        /* --- Commands between control steps: STOP ends the run, a tone changes
+         * the route from where the robot is now, START is already running. --- */
+        zumo_cmd_t c;
+        if (xQueueReceive(cmd_queue, &c, 0) == pdTRUE) {
+            if (c == CMD_STOP) {
+                printf("STOP received -> stopped\n");
+                end_run(false);
+                return;
+            }
+            if (c == CMD_START) {
+                printf("START received: already running\n");
+            } else {
+                route_t nr = (c == CMD_TONE_A) ? ROUTE_BARN : ROUTE_WP1;
+                motors_set_speeds(0, 0);
+                printf("%s heard -> go to %s\n", CMD_NAME[c],
+                       nr == ROUTE_BARN ? "the barn" : "waypoint 1");
+                build_route(nr, tm.x, tm.y);   // from the last known position
+                seg = 0;                       // restart the controller on the new path
+                mode = MODE_TURN;
+                v_cmd = V_MIN;
+                moving = false;
+                near_valid = false;
+                drive_ref_valid = false;
+                stall_ref_valid = false;
+                turn_boost = 0;
+                tm.v_cmd = 0;
+                tm_mode(ZM_STOPPED);
+                drain_rx();                    // next position is a fresh one
+                continue;
+            }
+        }
+
+        // Wait (up to 20 ms, so the safety timeout below still runs) for the next
+        // position frame from the "can" task. Only 0x200 / DLC 8 frames get there.
+        if (xQueueReceive(pos_mailbox, &rx, pdMS_TO_TICKS(20)) == pdTRUE) {
             last_rx = get_absolute_time();   // reset the timeout
             lp_data_t lp = decode_lp_frame(&rx);
             print_frame(&rx);
@@ -851,12 +1410,16 @@ static void zumo_task(void *params) {
                 motors_set_speeds(0, 0);
                 moving = false;
                 printf("| marker %d not seen -> STOP\n", lp.marker_id);
+                tm.pos_valid = false;
+                tm.v_cmd = 0;
+                tm_mode(ZM_MARKER_LOST);
                 continue;
             }
 
             float x = lp.x;
             float y = lp.y;
             float heading = heading_deg(&lp);
+            tm_pose(x, y, heading);
 
             /* --- Turn rate [deg/s] from this and the previous position ---
              * Frames closer than 50 ms, or an exact repeat of the last pose within
@@ -903,15 +1466,20 @@ static void zumo_task(void *params) {
                 moving = false;
                 near_valid = false;         // fresh progress check for the next waypoint
                 printf("| -> WAYPOINT %d REACHED (%.3f, %.3f) to_go=%.3f side=%.3f v=%.0f roll=%.3f%s\n",
-                       seg + 1, path[seg + 1].x, path[seg + 1].y, to_go, side, v_cmd, roll,
+                       path_wp[seg + 1], path[seg + 1].x, path[seg + 1].y, to_go, side, v_cmd, roll,
                        gave_up ? " (close enough, no progress)" : "");
+                tm.last_reached = (uint8_t)path_wp[seg + 1];
+                tm.reached++;
+                tm.v_cmd = 0;
                 if (seg == LAST_SEG) {
                     done = true;            // that was the final waypoint
                 } else {
                     seg++;                  // next segment starts at this corner
                     mode = MODE_TURN;       // rotate toward it before driving
                     v_cmd = V_MIN;
+                    tm.target_wp = (uint8_t)path_wp[seg + 1];
                 }
+                tm_mode(ZM_STOPPED);
                 continue;
             }
 
@@ -971,8 +1539,10 @@ static void zumo_task(void *params) {
                 drive_ref_valid = false;   // new reference when driving starts again
             }
 
-            printf("| seg%d x=%.3f y=%.3f hdg=%.1f Ld=%.3f L=(%.3f,%.3f)%s alpha=%.1f k=%.2f ",
-                   seg, x, y, heading, Ld, L.x, L.y, on_path ? "" : " OFFPATH", alpha, kappa);
+            tm.target_wp = (uint8_t)path_wp[seg + 1];
+            printf("| seg%d wp%d x=%.3f y=%.3f hdg=%.1f Ld=%.3f L=(%.3f,%.3f)%s alpha=%.1f k=%.2f ",
+                   seg, path_wp[seg + 1], x, y, heading, Ld, L.x, L.y,
+                   on_path ? "" : " OFFPATH", alpha, kappa);
 
             if (mode == MODE_TURN) {
                 /* Adaptive stall rescue: every TURN_STALL_MS, check how far the heading
@@ -999,6 +1569,8 @@ static void zumo_task(void *params) {
                 v_cmd = V_MIN;              // short lookahead when we start driving again
                 printf("-> ROTATE %s %ld pred=%.1f rate=%.0f%s\n", alpha > 0 ? "LEFT" : "RIGHT",
                        (long)s, alpha_pred, turn_rate, turn_boost > 0 ? " (stall boost)" : "");
+                tm.v_cmd = 0;               // no forward speed while rotating in place
+                tm_mode(ZM_ROTATE);
             } else {
                 /* Left ROTATE mode: forget the stall rescue. */
                 turn_boost = 0;
@@ -1012,6 +1584,8 @@ static void zumo_task(void *params) {
                 drive_curvature(v, kappa);
                 v_cmd = v;
                 printf("-> RPP v=%.0f stop_in=%.3f\n", v, stop_dist);
+                tm.v_cmd = (uint16_t)v;
+                tm_mode(ZM_DRIVE);
             }
             moving = true;
         }
@@ -1022,31 +1596,55 @@ static void zumo_task(void *params) {
             motors_set_speeds(0, 0);
             moving = false;
             printf("No CAN message for %d ms -> STOP\n", CAN_TIMEOUT_MS);
+            tm.v_cmd = 0;
+            tm_mode(ZM_NO_POSITION);
         }
     }
 
-    /* ----- Done: stop, yellow LED on, stay stopped forever ----- */
+    /* ----- Done: stop, park if this route ends at the barn, yellow LED on ----- */
     motors_set_speeds(0, 0);
-    printf("ALL %d WAYPOINTS REACHED\n", PATH_LEN);
-    yellow_led(1);
-    while (true) {
-        tight_loop_contents();
+    if (route == ROUTE_FULL) {
+        printf("ALL %d WAYPOINTS REACHED\n", PATH_LEN);
+    } else {
+        printf("ROUTE %s DONE: waypoint %d reached\n", ROUTE_NAME[route], path_wp[path_len - 1]);
     }
+#if PARK_AT_END
+    /* The last waypoint is the barn: park on it precisely, facing the barn angle.
+     * A STOP / START / tone during parking ends it (handled by wait_for_start). */
+    if (path_wp[path_len - 1] == PATH_LEN) {
+        tm_mode(ZM_PARKING);
+        park_at(waypoints[PATH_LEN - 1].x, waypoints[PATH_LEN - 1].y,
+                camera_to_heading(BARN_CAMERA_ANGLE_DEG));
+        motors_set_speeds(0, 0);
+    }
+#endif
+    end_run(true);
+    printf("Run finished: send START, press A or play a tone to go again\n");
 }
 
 /* ===========================================================================
- * Main: start USB serial, create the task(s), start the FreeRTOS scheduler
+ * Main: start USB serial, create the queues and the tasks (each pinned to its
+ * core, see "FreeRTOS layout" at the top), start the FreeRTOS scheduler.
  * ========================================================================= */
-#define ZUMO_TASK_STACK_WORDS  2048                  // 8 KB: printf with floats needs room
-#define ZUMO_TASK_PRIORITY     (tskIDLE_PRIORITY + 1)
-
 int main(void) {
     stdio_init_all();
 
-    BaseType_t ok = xTaskCreate(zumo_task, "zumo", ZUMO_TASK_STACK_WORDS, NULL,
-                                ZUMO_TASK_PRIORITY, NULL);
-    if (ok != pdPASS) {
-        printf("Could not create the zumo task\n");
+    pos_mailbox = xQueueCreate(1, sizeof(can_frame_t));
+    log_queue   = xQueueCreate(LOG_QUEUE_LEN, sizeof(log_line_t));
+    cmd_queue   = xQueueCreate(CMD_QUEUE_LEN, sizeof(zumo_cmd_t));
+    telem_mailbox = xQueueCreate(1, sizeof(telemetry_t));
+
+    BaseType_t ok = (pos_mailbox != NULL) && (log_queue != NULL) &&
+                    (cmd_queue != NULL) && (telem_mailbox != NULL);
+    ok = ok && xTaskCreateAffinitySet(log_task, "log", LOG_TASK_STACK, NULL,
+                                      LOG_TASK_PRIORITY, CORE1, NULL) == pdPASS;
+    ok = ok && xTaskCreateAffinitySet(can_task, "can", CAN_TASK_STACK, NULL,
+                                      CAN_TASK_PRIORITY, CORE0, &can_task_handle) == pdPASS;
+    ok = ok && xTaskCreateAffinitySet(control_task, "ctrl", CTRL_TASK_STACK, NULL,
+                                      CTRL_TASK_PRIORITY, CORE0, NULL) == pdPASS;
+    if (!ok) {
+        motors_set_speeds(0, 0);
+        puts("Could not create the queues/tasks (FreeRTOS heap too small?)");   // direct, not queued
     }
 
     vTaskStartScheduler();   // never returns while FreeRTOS runs

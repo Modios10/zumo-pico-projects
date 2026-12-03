@@ -3,8 +3,9 @@
  *
  * The RP2040 talks to the MCP2515 over SPI; the MCP2515 handles the CAN protocol
  * (bit timing, arbitration, CRC, ACK) and an external transceiver drives the bus.
- * This driver only supports standard 11-bit IDs, transmit buffer 0 (TXB0)
- * and receive buffer 0 (RXB0).
+ * This driver only supports standard 11-bit IDs and transmit buffer 0 (TXB0).
+ * It receives into both receive buffers (RXB0 + RXB1 with rollover), so two
+ * frames that arrive back to back are both kept.
  */
 #ifndef MCP2515_H
 #define MCP2515_H
@@ -59,9 +60,12 @@
 #define MCP2515_RXB0SIDL  0x62  // Received standard ID bits 2..0 in bits 7..5
 #define MCP2515_RXB0DLC   0x65  // Received data length code (low 4 bits)
 #define MCP2515_RXB0D0    0x66  // First of 8 received data bytes (0x66..0x6D)
+#define MCP2515_RXB1CTRL  0x70  // Receive buffer 1: same layout as RXB0, 0x10 higher
+#define MCP2515_RXB1_OFFSET 0x10
 
 /* Bits inside CANINTE / CANINTF */
 #define MCP2515_CANINTF_RX0IF 0x01  // RXB0 holds a new message
+#define MCP2515_CANINTF_RX1IF 0x02  // RXB1 holds a new message
 #define MCP2515_CANINTF_TX0IF 0x04  // TXB0 finished transmitting
 
 /* Operating modes (value of bits 7-5 in CANCTRL / CANSTAT) */
@@ -89,8 +93,8 @@ uint8_t mcp2515_read_status(void);                  // Quick RX/TX status byte
 bool    mcp2515_set_mode(uint8_t mode);             // Request a mode and wait until it is active
 bool    mcp2515_set_bitrate_500kbps_8mhz(void);     // 500 kbps bit timing for an 8 MHz crystal
 bool    mcp2515_send_message(const can_frame_t *frame); // Transmit via TXB0 (blocking)
-bool    mcp2515_message_available(void);            // true if RXB0 holds a new frame
-bool    mcp2515_read_message(can_frame_t *frame);   // Copy RXB0 into frame and free the buffer
+bool    mcp2515_message_available(void);            // true if RXB0 or RXB1 holds a new frame
+bool    mcp2515_read_message(can_frame_t *frame);   // Copy the oldest frame out and free its buffer
 
 
 #endif // MCP2515_H

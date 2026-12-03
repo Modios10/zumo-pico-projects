@@ -39,8 +39,11 @@
 #define MCP2515_RXB0SIDL  0x62
 #define MCP2515_RXB0DLC   0x65
 #define MCP2515_RXB0D0    0x66
+#define MCP2515_RXB1CTRL  0x70     // receive buffer 1: same layout as RXB0, 0x10 higher
+#define MCP2515_RXB1_OFFSET 0x10
 
 #define MCP2515_CANINTF_RX0IF 0x01
+#define MCP2515_CANINTF_RX1IF 0x02
 #define MCP2515_CANINTF_TX0IF 0x04
 
 #define MCP2515_MODE_NORMAL     0x00

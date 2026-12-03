@@ -93,7 +93,9 @@ bool mcp2515_set_bitrate_500kbps_8mhz(void) {
     mcp2515_write_register(MCP2515_CNF2, 0x90);
     mcp2515_write_register(MCP2515_CNF3, 0x02);
     mcp2515_write_register(MCP2515_CANINTE, MCP2515_CANINTF_RX0IF);
-    mcp2515_write_register(MCP2515_RXB0CTRL, 0x60); // accept all messages, no filters/masks
+    // Accept all messages, no filters/masks; BUKT (0x04): RXB0 full -> roll over to RXB1.
+    mcp2515_write_register(MCP2515_RXB0CTRL, 0x64);
+    mcp2515_write_register(MCP2515_RXB1CTRL, 0x60);
     return true;
 }
 bool mcp2515_send_message(const can_frame_t *frame) {
@@ -139,18 +141,32 @@ bool mcp2515_send_message(const can_frame_t *frame) {
     return true;
 }
 bool mcp2515_message_available(void) {
-    return (mcp2515_read_register(MCP2515_CANINTF) & MCP2515_CANINTF_RX0IF) != 0;
+    return (mcp2515_read_register(MCP2515_CANINTF) &
+            (MCP2515_CANINTF_RX0IF | MCP2515_CANINTF_RX1IF)) != 0;
 }
-bool mcp2515_read_message(can_frame_t *frame) {
-    if (!mcp2515_message_available()) return false;
-    uint8_t sidh = mcp2515_read_register(MCP2515_RXB0SIDH);
-    uint8_t sidl = mcp2515_read_register(MCP2515_RXB0SIDL);
+// Copies receive buffer 'off' (0 = RXB0, MCP2515_RXB1_OFFSET = RXB1) and frees it.
+static void read_rx_buffer(uint8_t off, uint8_t flag, can_frame_t *frame) {
+    uint8_t sidh = mcp2515_read_register(MCP2515_RXB0SIDH + off);
+    uint8_t sidl = mcp2515_read_register(MCP2515_RXB0SIDL + off);
     frame->id = ((uint32_t)sidh << 3) | (sidl >> 5);
 
-    frame->dlc = mcp2515_read_register(MCP2515_RXB0DLC) & 0x0F;
+    frame->dlc = mcp2515_read_register(MCP2515_RXB0DLC + off) & 0x0F;
+    if (frame->dlc > 8) frame->dlc = 8;   // never copy more than data[] holds
     for (uint8_t i = 0; i < frame->dlc; i++) {
-        frame->data[i] = mcp2515_read_register(MCP2515_RXB0D0 + i);
+        frame->data[i] = mcp2515_read_register(MCP2515_RXB0D0 + off + i);
     }
-    mcp2515_modify_register(MCP2515_CANINTF, MCP2515_CANINTF_RX0IF, 0x00);
-    return true;
+    mcp2515_modify_register(MCP2515_CANINTF, flag, 0x00);
+}
+// Reads RXB0 first (with rollover it holds the older frame), then RXB1.
+bool mcp2515_read_message(can_frame_t *frame) {
+    uint8_t intf = mcp2515_read_register(MCP2515_CANINTF);
+    if (intf & MCP2515_CANINTF_RX0IF) {
+        read_rx_buffer(0, MCP2515_CANINTF_RX0IF, frame);
+        return true;
+    }
+    if (intf & MCP2515_CANINTF_RX1IF) {
+        read_rx_buffer(MCP2515_RXB1_OFFSET, MCP2515_CANINTF_RX1IF, frame);
+        return true;
+    }
+    return false;
 }
