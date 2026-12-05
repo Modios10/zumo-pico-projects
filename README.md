@@ -7,14 +7,14 @@ link and audio signal processing.
 | Project | Board | What it does |
 |---|---|---|
 | [`wifi_LocalPositioning`](wifi_LocalPositioning) | Pico 2 W + MCP2515 | Receives ArUco marker positions (JSON over Wi-Fi/UDP port 5000), keeps the Zumo's marker and forwards x, y and heading on the CAN bus every 100 ms. |
-| [`ZumoCAN`](ZumoCAN) | Zumo 2040 + MCP2515 | Reads the position frames from CAN and follows a list of waypoints (turn in place, then drive with steering correction). |
-| [`DSP_microphone`](DSP_microphone) | Pico 2 W | Samples a microphone on GP26 with ADC + DMA at 16 kHz and detects a 1000 Hz or 1600 Hz tone using Goertzel and an FFT. |
+| [`ZumoCAN`](ZumoCAN) | Zumo 2040 + MCP2515 | Reads the position frames from CAN and follows a list of waypoints with Regulated Pure Pursuit (RPP): adaptive lookahead, curvature-based speed regulation, and rotation in place (with hysteresis) when the heading error is large. Runs as FreeRTOS tasks (CAN, control, logging) split across the two RP2040 cores. |
+| [`DSP_microphone`](DSP_microphone) | Pico 2 W | Samples a microphone on GP26 with ADC + DMA at 16 kHz and detects a 1000 Hz or 1600 Hz tone using Goertzel and an FFT, with optional FIR / IIR filtering. Detection hit rate with and without injected noise is measured in [`tests/`](DSP_microphone/tests). |
 
 ## System overview
 
 ```
 Camera + PC  --Wi-Fi/UDP-->  Pico 2 W  --CAN 500 kbps-->  Zumo 2040
-(ArUco x, y, angle)          (wifi_LocalPositioning)      (ZumoCAN: waypoint following)
+(ArUco x, y, angle)          (wifi_LocalPositioning)      (ZumoCAN: RPP waypoint following)
 ```
 
 CAN frame `0x200`, DLC 8, big-endian int16 values:
